@@ -189,18 +189,12 @@ function SurahPage() {
     [navigate],
   )
 
-  const {
-    containerRef,
-    session,
-    initialProgress,
-    handleRefsReady,
-    turnToSurah,
-    isTurning,
-  } = useBookPageTurn({
-    surah,
-    verses,
-    onNavigate: handleNavigateSurah,
-  })
+  const { containerRef, session, handleRefsReady, turnToSurah, isTurning } =
+    useBookPageTurn({
+      surah,
+      verses,
+      onNavigate: handleNavigateSurah,
+    })
 
   const handleTurnLinkClick = (
     e: React.MouseEvent<HTMLAnchorElement>,
@@ -268,7 +262,7 @@ function SurahPage() {
         {/* Surah header: prev/next links, metadata, names */}
         <header
           data-book-header="true"
-          className="rounded-lg border border-(--app-border) bg-(--app-surface) p-4 shadow-sm"
+          className="select-none rounded-lg border border-(--app-border) bg-(--app-surface) p-4 shadow-sm"
         >
           {/* Top navigation row */}
           <div className="flex select-none items-center justify-between border-b border-(--app-border) pb-3 mb-4">
@@ -426,7 +420,6 @@ function SurahPage() {
         {session && (
           <BookPageTurnOverlay
             session={session}
-            initialProgress={initialProgress}
             onRefsReady={handleRefsReady}
           />
         )}

@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import {
-  applyBookTurnFrame,
+  applyDesktopSlideFrame,
+  applyPaperCornerFrame,
   captureVisibleSheetSlice,
   createTopSheetSlice,
+  getCornerCompletionPoint,
+  getCornerOrigin,
   measureBookStageGeometry,
+  sampleProgrammaticCornerPath,
 } from '#/components/book-page-turn'
 import type {
   BookStageGeometry,
@@ -12,6 +16,8 @@ import type {
   BookTurnDomRefs,
   BookTurnMode,
   BookTurnSession,
+  PaperCorner,
+  Point2D,
 } from '#/components/book-page-turn'
 import {
   getCachedVersesBySurah,
@@ -31,8 +37,8 @@ type GestureMode = 'idle' | 'scroll' | 'turn' | 'boundary'
 export type PageEdgeZone = 'left' | 'right' | null
 
 /**
- * Returns true on mobile viewports (< 768px) where the 3D curved soft-paper
- * page peel is enabled. Desktop (>= 768px) uses a smooth unclipped slide.
+ * Returns true on mobile viewports (< 768px) where the 3D physical paper curl
+ * is enabled. Desktop (>= 768px) uses a smooth unclipped cross-slide.
  */
 export function isMobileBookViewport(width?: number): boolean {
   const viewportWidth =
@@ -50,7 +56,7 @@ export function detectPageEdgeZone(
   colWidth: number,
 ): PageEdgeZone {
   if (colWidth <= 0) return null
-  const edgeWidth = Math.max(56, Math.min(96, colWidth * 0.18))
+  const edgeWidth = Math.max(64, Math.min(96, colWidth * 0.2))
   const localX = clientX - colLeft
 
   if (localX >= -24 && localX <= edgeWidth) {
@@ -82,7 +88,6 @@ function prefersReducedMotion(): boolean {
 
 /**
  * Evaluates a cubic-bezier easing curve (P1x, P1y, P2x, P2y) for t in [0, 1].
- * Used for a crisp paper lift and cushioned landing on programmatic page turns.
  */
 function sampleCubicBezier(
   t: number,
@@ -102,7 +107,6 @@ function sampleCubicBezier(
   const by = 3 * (y2 - y1) - cy
   const ay = 1 - cy - by
 
-  // Solve x(u) = t with 5 Newton-Raphson iterations
   let u = t
   for (let i = 0; i < 5; i++) {
     const x = ((ax * u + bx) * u + cx) * u - t
@@ -114,20 +118,38 @@ function sampleCubicBezier(
   return ((ay * u + by) * u + cy) * u
 }
 
-function easeBookTurn(t: number): number {
-  return sampleCubicBezier(t, 0.22, 0.68, 0.2, 1.0)
+/** Smooth natural ease-in-out so button-click turns lift gently and glide cleanly */
+function easePaperTurn(t: number): number {
+  return sampleCubicBezier(t, 0.34, 0.06, 0.2, 1.0)
 }
 
+/** Smooth momentum deceleration when releasing an interactive drag */
 function easeOutCubic(t: number): number {
   return 1 - Math.pow(1 - t, 3)
 }
 
+function easeDesktopSlide(t: number): number {
+  return sampleCubicBezier(t, 0.24, 0.8, 0.24, 1.0)
+}
+
+type PendingAnimation =
+  | {
+      kind: 'programmatic-peel'
+      sessionId: number
+      durationMs: number
+    }
+  | {
+      kind: 'desktop-slide'
+      sessionId: number
+      durationMs: number
+    }
+
 /**
- * Coordinates interactive 3D physical book page turns (via touch swipe, desktop
- * mouse drag, Prev/Next buttons, keyboard arrows, and browser Back/Forward).
- *
- * All per-frame transforms run through direct DOM refs in requestAnimationFrame
- * so both interactive dragging and animated page turns stay locked at 60/120fps.
+ * Coordinates:
+ * - Mobile (< 768px): True 2D physical paper curl that follows your finger or
+ *   mouse in any direction (up, down, left, right, diagonally) from the left or
+ *   right edge, plus natural human-hand curved turns on Prev/Next clicks.
+ * - Desktop (>= 768px): Smooth dual-layer horizontal cross-slide.
  */
 export function useBookPageTurn({
   surah,
@@ -136,12 +158,12 @@ export function useBookPageTurn({
 }: UseBookPageTurnOptions) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [session, setSession] = useState<BookTurnSession | null>(null)
-  const [initialProgress, setInitialProgress] = useState(0)
 
   const domRefsRef = useRef<BookTurnDomRefs | null>(null)
   const sessionRef = useRef<BookTurnSession | null>(null)
-  const progressRef = useRef(0)
+  const cornerPosRef = useRef<Point2D>({ x: 0, y: 0 })
   const rafIdRef = useRef<number | null>(null)
+  const pendingAnimRef = useRef<PendingAnimation | null>(null)
   const turnCounterRef = useRef(0)
 
   // Always-fresh refs so native event listeners never see stale closures
@@ -152,8 +174,6 @@ export function useBookPageTurn({
   versesRef.current = verses
   onNavigateRef.current = onNavigate
 
-  // Track previous rendered surah so browser Back/Forward or AudioPlayer
-  // route changes can also trigger a seamless 3D page turn.
   const prevRenderedRef = useRef<{
     surah: QuranSurah
     verses: Array<QuranVerse>
@@ -161,6 +181,7 @@ export function useBookPageTurn({
   const initiatedTargetRef = useRef<number | null>(null)
 
   const cancelAnimation = useCallback(() => {
+    pendingAnimRef.current = null
     if (rafIdRef.current !== null) {
       window.cancelAnimationFrame(rafIdRef.current)
       rafIdRef.current = null
@@ -171,48 +192,28 @@ export function useBookPageTurn({
     cancelAnimation()
     sessionRef.current = null
     domRefsRef.current = null
-    progressRef.current = 0
     setSession(null)
   }, [cancelAnimation])
 
-  // Clean up any running animation strictly on unmount (not on surah change).
   useEffect(() => {
     return () => {
       cancelAnimation()
     }
   }, [cancelAnimation])
 
-  const animateProgress = useCallback(
-    (
-      from: number,
-      to: number,
-      durationMs: number,
-      easing: (t: number) => number,
-      onDone: () => void,
-    ) => {
-      cancelAnimation()
+  const runRafLoop = useCallback(
+    (durationMs: number, onTick: (t: number) => void, onDone: () => void) => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
       const startTime = performance.now()
 
       const tick = (now: number) => {
-        const active = sessionRef.current
-        if (!active) return
-
+        if (!sessionRef.current) return
         const elapsed = now - startTime
         const t = durationMs <= 0 ? 1 : Math.min(1, elapsed / durationMs)
-        const eased = easing(t)
-        const current = from + (to - from) * eased
-        progressRef.current = current
-
-        if (domRefsRef.current) {
-          applyBookTurnFrame(
-            domRefsRef.current,
-            current,
-            active.direction,
-            active.geometry,
-            active.grabYRatio,
-            active.mode,
-          )
-        }
+        onTick(t)
 
         if (t < 1) {
           rafIdRef.current = window.requestAnimationFrame(tick)
@@ -222,21 +223,94 @@ export function useBookPageTurn({
         }
       }
 
+      // Paint frame 0 immediately so there's zero startup flash
+      onTick(0)
       rafIdRef.current = window.requestAnimationFrame(tick)
     },
-    [cancelAnimation],
+    [],
+  )
+
+  const startPendingAnimation = useCallback(
+    (refs: BookTurnDomRefs, active: BookTurnSession) => {
+      const pending = pendingAnimRef.current
+      if (!pending || pending.sessionId !== active.id) return
+      pendingAnimRef.current = null
+
+      if (pending.kind === 'desktop-slide') {
+        runRafLoop(
+          pending.durationMs,
+          (t) => {
+            const p = easeDesktopSlide(t)
+            applyDesktopSlideFrame(refs, p, active.direction, active.geometry)
+          },
+          finishSession,
+        )
+        return
+      }
+
+      // Programmatic mobile paper turn: smooth human-hand Bezier curve from top corner
+      runRafLoop(
+        pending.durationMs,
+        (t) => {
+          const eased = easePaperTurn(t)
+          const pt = sampleProgrammaticCornerPath(
+            eased,
+            active.corner,
+            active.geometry.colWidth,
+            active.geometry.stageHeight,
+          )
+          cornerPosRef.current = pt
+          applyPaperCornerFrame(refs, pt, active.corner, active.geometry)
+        },
+        finishSession,
+      )
+    },
+    [finishSession, runRafLoop],
+  )
+
+  /**
+   * Smoothly animates the held paper corner from its current live 2D position
+   * to a destination point (either finishing off the spine or falling back flat).
+   */
+  const animateCornerFromTo = useCallback(
+    (
+      from: Point2D,
+      to: Point2D,
+      durationMs: number,
+      arcSagY: number,
+      onDone: () => void,
+    ) => {
+      runRafLoop(
+        durationMs,
+        (t) => {
+          const active = sessionRef.current
+          const refs = domRefsRef.current
+          if (!active || !refs) return
+
+          const e = easeOutCubic(t)
+          const pt: Point2D = {
+            x: from.x + (to.x - from.x) * e,
+            y: from.y + (to.y - from.y) * e + Math.sin(e * Math.PI) * arcSagY,
+          }
+          cornerPosRef.current = pt
+          applyPaperCornerFrame(refs, pt, active.corner, active.geometry)
+        },
+        onDone,
+      )
+    },
+    [runRafLoop],
   )
 
   const createSession = useCallback(
     (
       mode: BookTurnMode,
       direction: BookTurnDirection,
+      corner: PaperCorner,
       fromSurah: QuranSurah,
       fromVerses: Array<QuranVerse>,
       targetSurah: QuranSurah,
       targetVerses: Array<QuranVerse>,
       geometry: BookStageGeometry,
-      grabYRatio = 0.14,
     ): BookTurnSession => {
       const bookmarks = useBookmarksStore.getState()
       const currentSlice = captureVisibleSheetSlice(
@@ -259,8 +333,8 @@ export function useBookPageTurn({
         id: turnCounterRef.current,
         mode,
         direction,
+        corner,
         geometry,
-        grabYRatio,
         underSheet: targetSlice,
         topSheet: currentSlice,
       }
@@ -269,8 +343,8 @@ export function useBookPageTurn({
   )
 
   /**
-   * Starts a full programmatic 3D page turn (used by Prev/Next links,
-   * bottom nav links, side arrows, and keyboard ArrowLeft/ArrowRight).
+   * Programmatic page turn (Prev/Next buttons, desktop side arrows, keyboard).
+   * Starts cleanly at t=0 once overlay refs mount so the corner lift is never skipped.
    */
   const turnToSurah = useCallback(
     (targetSurahId: number) => {
@@ -292,6 +366,8 @@ export function useBookPageTurn({
       const direction: BookTurnDirection =
         targetSurahId > currentSurah.id ? 'next' : 'prev'
       const mode: BookTurnMode = isMobileBookViewport() ? 'peel' : 'slide'
+      const corner: PaperCorner =
+        direction === 'next' ? 'top-right' : 'top-left'
 
       const targetSurah = getSurahById(targetSurahId)
       if (!targetSurah) return
@@ -302,6 +378,7 @@ export function useBookPageTurn({
         const nextSession = createSession(
           mode,
           direction,
+          corner,
           surahRef.current,
           versesRef.current,
           targetSurah,
@@ -309,17 +386,22 @@ export function useBookPageTurn({
           geometry,
         )
 
+        cornerPosRef.current = getCornerOrigin(
+          corner,
+          geometry.colWidth,
+          geometry.stageHeight,
+        )
         sessionRef.current = nextSession
-        progressRef.current = 0
-        setInitialProgress(0)
+        pendingAnimRef.current = {
+          kind: mode === 'peel' ? 'programmatic-peel' : 'desktop-slide',
+          sessionId: nextSession.id,
+          durationMs: mode === 'peel' ? 620 : 380,
+        }
         setSession(nextSession)
 
         initiatedTargetRef.current = targetSurahId
         onNavigateRef.current(targetSurahId)
         window.scrollTo({ top: 0, behavior: 'instant' })
-
-        const durationMs = mode === 'peel' ? 440 : 380
-        animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
       }
 
       const cached = getCachedVersesBySurah(targetSurahId)
@@ -328,12 +410,11 @@ export function useBookPageTurn({
         return
       }
 
-      // Rare uncached target (e.g. direct jump): load quickly then animate cleanly.
       void prefetchSurah(targetSurahId).then((loaded) => {
         launchTurn(loaded ?? [])
       })
     },
-    [animateProgress, cancelAnimation, createSession, finishSession],
+    [cancelAnimation, createSession],
   )
 
   // Handle external surah-to-surah navigations (browser Back/Forward or AudioPlayer).
@@ -345,7 +426,6 @@ export function useBookPageTurn({
       return
     }
 
-    // If this transition was already initiated by swipe/button/keyboard, don't duplicate.
     if (initiatedTargetRef.current === surah.id) {
       initiatedTargetRef.current = null
       return
@@ -358,11 +438,13 @@ export function useBookPageTurn({
     const direction: BookTurnDirection =
       surah.id > prev.surah.id ? 'next' : 'prev'
     const mode: BookTurnMode = isMobileBookViewport() ? 'peel' : 'slide'
+    const corner: PaperCorner = direction === 'next' ? 'top-right' : 'top-left'
 
     const geometry = measureBookStageGeometry(containerRef.current)
     const nextSession = createSession(
       mode,
       direction,
+      corner,
       prev.surah,
       prev.verses,
       surah,
@@ -370,16 +452,21 @@ export function useBookPageTurn({
       geometry,
     )
 
+    cornerPosRef.current = getCornerOrigin(
+      corner,
+      geometry.colWidth,
+      geometry.stageHeight,
+    )
     sessionRef.current = nextSession
-    progressRef.current = 0
-    setInitialProgress(0)
+    pendingAnimRef.current = {
+      kind: mode === 'peel' ? 'programmatic-peel' : 'desktop-slide',
+      sessionId: nextSession.id,
+      durationMs: mode === 'peel' ? 600 : 360,
+    }
     setSession(nextSession)
+  }, [surah, verses, createSession])
 
-    const durationMs = mode === 'peel' ? 420 : 360
-    animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
-  }, [surah, verses, animateProgress, createSession, finishSession])
-
-  // Keyboard ArrowLeft / ArrowRight book flipping on desktop.
+  // Keyboard ArrowLeft / ArrowRight navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
@@ -408,7 +495,7 @@ export function useBookPageTurn({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [turnToSurah])
 
-  // Interactive 1:1 finger & desktop mouse drag-to-turn-page controller.
+  // Interactive 2D real-paper edge drag controller (mobile viewports < 768px)
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
@@ -424,8 +511,9 @@ export function useBookPageTurn({
       lastTime: 0,
       velocityX: 0,
       direction: 'next' as BookTurnDirection,
+      corner: 'top-right' as PaperCorner,
       targetId: 0,
-      dragSpan: 320,
+      geometry: null as BookStageGeometry | null,
       boundaryResetTimer: null as number | null,
     }
 
@@ -460,36 +548,43 @@ export function useBookPageTurn({
 
       cancelAnimation()
       const geometry = measureBookStageGeometry(container)
-      gesture.direction = direction
-      gesture.targetId = targetId
-      gesture.dragSpan = Math.max(240, Math.min(geometry.colWidth * 0.85, 440))
+      const localStartY = gesture.startY - geometry.stageTop
+      const isBottomGrab = localStartY > geometry.stageHeight * 0.58
 
-      const grabYRatio = Math.max(
-        0,
-        Math.min(
-          1,
-          (gesture.startY - geometry.stageTop) / geometry.stageHeight,
-        ),
-      )
+      const corner: PaperCorner =
+        direction === 'next'
+          ? isBottomGrab
+            ? 'bottom-right'
+            : 'top-right'
+          : isBottomGrab
+            ? 'bottom-left'
+            : 'top-left'
+
+      gesture.direction = direction
+      gesture.corner = corner
+      gesture.targetId = targetId
+      gesture.geometry = geometry
 
       const cachedVerses = getCachedVersesBySurah(targetId)
       const nextSession = createSession(
         'peel',
         direction,
+        corner,
         currentSurah,
         versesRef.current,
         targetSurah,
         cachedVerses ?? [],
         geometry,
-        grabYRatio,
       )
 
+      cornerPosRef.current = getCornerOrigin(
+        corner,
+        geometry.colWidth,
+        geometry.stageHeight,
+      )
       sessionRef.current = nextSession
-      progressRef.current = 0
-      setInitialProgress(0)
       setSession(nextSession)
 
-      // If neighbor chunk wasn't finished prefetching yet, hydrate sheet once ready.
       if (!cachedVerses) {
         const sessionId = nextSession.id
         void prefetchSurah(targetId).then((loaded) => {
@@ -505,9 +600,53 @@ export function useBookPageTurn({
             underSheet: updatedSlice,
           }
           sessionRef.current = patched
-          setInitialProgress(progressRef.current)
           setSession(patched)
         })
+      }
+    }
+
+    const computeLiveCornerPoint = (
+      clientX: number,
+      clientY: number,
+      geometry: BookStageGeometry,
+      corner: PaperCorner,
+    ): Point2D => {
+      const W = geometry.colWidth
+      const H = geometry.stageHeight
+      const origin = getCornerOrigin(corner, W, H)
+
+      const dx = clientX - gesture.startX
+      const dy = clientY - gesture.startY
+
+      // Map horizontal drag smoothly across the full 2*W physical fold span so
+      // dragging edge-to-edge on mobile peels the entire sheet while keeping
+      // vertical up/down cursor motion 1:1 responsive like real paper.
+      const isRight = corner === 'top-right' || corner === 'bottom-right'
+      const isTop = corner === 'top-right' || corner === 'top-left'
+      const inwardDx = isRight ? Math.min(0, dx) : Math.max(0, dx)
+
+      // Gentle vertical peel sag gives natural paper weight even on purely horizontal drags
+      const naturalSag =
+        (isTop ? 1 : -1) * Math.min(44, Math.abs(inwardDx) * 0.14)
+
+      // If grabbed near the corner, follow cursor Y directly; if grabbed mid-edge,
+      // blend smoothly from the corner so there is zero jump on frame 1 while still
+      // responding freely when moving up, down, left, or right!
+      const localCurrY = clientY - geometry.stageTop
+      const distFromCornerY = Math.abs(
+        gesture.startY - geometry.stageTop - origin.y,
+      )
+      const directBlend =
+        distFromCornerY < 110 ? 1 : Math.min(1, Math.hypot(dx, dy) / 220) * 0.65
+
+      const deltaDrivenY = origin.y + dy * 1.25 + naturalSag
+      const targetY =
+        deltaDrivenY * (1 - directBlend) +
+        (localCurrY + naturalSag * 0.3) * directBlend
+
+      return {
+        x: origin.x + inwardDx * 1.85,
+        y: targetY,
       }
     }
 
@@ -519,7 +658,6 @@ export function useBookPageTurn({
       if (prefersReducedMotion()) return false
       if (!isMobileBookViewport()) return false
 
-      // Only initiate a page-peel drag when grabbing from the left or right edge
       const mainEl = container.closest('main') ?? container
       const rect = mainEl.getBoundingClientRect()
       const edgeZone = detectPageEdgeZone(clientX, rect.left, rect.width)
@@ -536,6 +674,7 @@ export function useBookPageTurn({
       gesture.lastX = clientX
       gesture.lastTime = performance.now()
       gesture.velocityX = 0
+      gesture.geometry = null
       return true
     }
 
@@ -557,21 +696,20 @@ export function useBookPageTurn({
       if (gesture.mode === 'idle') {
         const absX = Math.abs(dx)
         const absY = Math.abs(dy)
-        const lockThreshold = gesture.pointerType === 'mouse' ? 14 : 10
+        const lockThreshold = gesture.pointerType === 'mouse' ? 10 : 8
 
-        // Require inward drag matching the grabbed edge (right edge -> drag left; left edge -> drag right)
         const validInwardDrag =
           (gesture.edgeZone === 'right' && dx < -lockThreshold) ||
           (gesture.edgeZone === 'left' && dx > lockThreshold)
 
-        if (validInwardDrag && absX > absY * 1.15) {
+        if (validInwardDrag && absX > absY * 0.9) {
           gesture.mode = 'turn'
           if (gesture.pointerType === 'mouse') {
             document.body.style.cursor = 'grabbing'
             document.body.style.userSelect = 'none'
           }
           startInteractiveTurn(gesture.edgeZone === 'right' ? 'next' : 'prev')
-        } else if (absY > 10 && absY >= absX) {
+        } else if (absY > 12 && absY > absX * 1.3) {
           gesture.mode = 'scroll'
           return
         } else {
@@ -582,7 +720,6 @@ export function useBookPageTurn({
       preventDefault()
 
       if (gesture.mode === 'boundary') {
-        // Gentle book-cover resistance at Surah 1 / Surah 114
         const damped = Math.max(-28, Math.min(28, dx * 0.14))
         const tiltDeg = Math.max(-7, Math.min(7, (dx / 300) * 6))
         container.style.transform = `perspective(1600px) translate3d(${damped.toFixed(1)}px, 0, 0) rotateY(${tiltDeg.toFixed(2)}deg)`
@@ -590,23 +727,23 @@ export function useBookPageTurn({
       }
 
       const active = sessionRef.current
-      if (!active) return
+      const geometry = gesture.geometry ?? active?.geometry
+      if (!active || !geometry) return
 
-      const raw =
-        gesture.direction === 'next'
-          ? Math.max(0, -dx) / gesture.dragSpan
-          : Math.max(0, dx) / gesture.dragSpan
-      const p = Math.max(0, Math.min(1, raw))
-      progressRef.current = p
+      const cornerPt = computeLiveCornerPoint(
+        clientX,
+        clientY,
+        geometry,
+        active.corner,
+      )
+      cornerPosRef.current = cornerPt
 
       if (domRefsRef.current) {
-        applyBookTurnFrame(
+        applyPaperCornerFrame(
           domRefsRef.current,
-          p,
-          active.direction,
-          active.geometry,
-          active.grabYRatio,
-          active.mode,
+          cornerPt,
+          active.corner,
+          geometry,
         )
       }
     }
@@ -625,7 +762,6 @@ export function useBookPageTurn({
       }
 
       if (wasMouseDrag) {
-        // Suppress trailing click event after a mouse book-drag
         const blockClick = (ev: MouseEvent) => {
           ev.preventDefault()
           ev.stopPropagation()
@@ -652,12 +788,23 @@ export function useBookPageTurn({
       }
 
       gesture.mode = 'idle'
-      const currentP = progressRef.current
+      const active = sessionRef.current
+      if (!active) return
+
+      const W = active.geometry.colWidth
+      const H = active.geometry.stageHeight
+      const currentPt = cornerPosRef.current
+      const isRight =
+        active.corner === 'top-right' || active.corner === 'bottom-right'
+      const progress = isRight
+        ? Math.max(0, Math.min(1, (W - currentPt.x) / (2 * W)))
+        : Math.max(0, Math.min(1, currentPt.x / (2 * W)))
+
       const isFlick =
-        currentP > 0.04 &&
+        progress > 0.04 &&
         ((gesture.direction === 'next' && gesture.velocityX < -0.35) ||
           (gesture.direction === 'prev' && gesture.velocityX > 0.35))
-      const shouldCommit = currentP > 0.22 || isFlick
+      const shouldCommit = progress > 0.25 || isFlick
 
       if (shouldCommit && gesture.targetId >= 1 && gesture.targetId <= 114) {
         const targetId = gesture.targetId
@@ -665,12 +812,18 @@ export function useBookPageTurn({
         onNavigateRef.current(targetId)
         window.scrollTo({ top: 0, behavior: 'instant' })
 
-        const remaining = 1 - currentP
-        const durationMs = Math.max(170, Math.round(remaining * 360))
-        animateProgress(currentP, 1, durationMs, easeOutCubic, finishSession)
+        const dest = getCornerCompletionPoint(active.corner, W, H)
+        const remaining = 1 - progress
+        const durationMs = Math.max(220, Math.round(remaining * 460))
+        const sag =
+          (active.corner === 'top-right' || active.corner === 'top-left'
+            ? 1
+            : -1) * Math.min(32, remaining * 40)
+        animateCornerFromTo(currentPt, dest, durationMs, sag, finishSession)
       } else {
-        const durationMs = Math.max(150, Math.round(currentP * 260))
-        animateProgress(currentP, 0, durationMs, easeOutCubic, finishSession)
+        const origin = getCornerOrigin(active.corner, W, H)
+        const durationMs = Math.max(180, Math.round(progress * 320))
+        animateCornerFromTo(currentPt, origin, durationMs, 0, finishSession)
       }
     }
 
@@ -737,27 +890,34 @@ export function useBookPageTurn({
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
     }
-  }, [animateProgress, cancelAnimation, createSession, finishSession])
+  }, [animateCornerFromTo, cancelAnimation, createSession, finishSession])
 
-  const handleRefsReady = useCallback((refs: BookTurnDomRefs) => {
-    domRefsRef.current = refs
-    const active = sessionRef.current
-    if (active) {
-      applyBookTurnFrame(
-        refs,
-        progressRef.current,
-        active.direction,
-        active.geometry,
-        active.grabYRatio,
-        active.mode,
-      )
-    }
-  }, [])
+  const handleRefsReady = useCallback(
+    (refs: BookTurnDomRefs) => {
+      domRefsRef.current = refs
+      const active = sessionRef.current
+      if (!active) return
+
+      if (pendingAnimRef.current?.sessionId === active.id) {
+        startPendingAnimation(refs, active)
+        return
+      }
+
+      if (active.mode === 'peel') {
+        applyPaperCornerFrame(
+          refs,
+          cornerPosRef.current,
+          active.corner,
+          active.geometry,
+        )
+      }
+    },
+    [startPendingAnimation],
+  )
 
   return {
     containerRef,
     session,
-    initialProgress,
     handleRefsReady,
     turnToSurah,
     isTurning: session !== null,

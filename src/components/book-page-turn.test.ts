@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyBookTurnFrame } from './book-page-turn'
+import {
+  applyDesktopSlideFrame,
+  applyPaperCornerFrame,
+  constrainCornerToSpine,
+  getCornerCompletionPoint,
+  getCornerOrigin,
+  sampleProgrammaticCornerPath,
+} from './book-page-turn'
 import type { BookStageGeometry, BookTurnDomRefs } from './book-page-turn'
 import {
   detectPageEdgeZone,
@@ -46,101 +53,130 @@ function createMockRefs(): BookTurnDomRefs {
     flapDropShadowGradEl: document.createElementNS(svgNS, 'linearGradient'),
     flapCylinderPathEl: document.createElementNS(svgNS, 'path'),
     flapCylinderGradEl: document.createElementNS(svgNS, 'linearGradient'),
+    flapEdgeRimPathEl: document.createElementNS(svgNS, 'path'),
   }
 }
 
-describe('applyBookTurnFrame (soft curved page peel)', () => {
-  it('leaves the page flat at rest and clears all peel overlays at endpoints', () => {
-    const refs = createMockRefs()
+describe('2D physical paper spine constraints', () => {
+  it('keeps pulled corners within both physical book-spine circles', () => {
+    const W = 390
+    const H = 760
 
-    applyBookTurnFrame(refs, 0, 'next', desktopGeometry)
+    const clamped = constrainCornerToSpine(
+      { x: 200, y: 900 },
+      'top-right',
+      W,
+      H,
+    )
+    expect(Math.hypot(clamped.x, clamped.y)).toBeLessThanOrEqual(W + 0.01)
+    expect(Math.hypot(clamped.x, clamped.y - H)).toBeLessThanOrEqual(
+      Math.hypot(W, H) + 0.01,
+    )
+  })
+
+  it('produces a smooth curved programmatic path from resting corner to opposite spine', () => {
+    const W = 390
+    const H = 760
+    const start = sampleProgrammaticCornerPath(0, 'top-right', W, H)
+    const mid = sampleProgrammaticCornerPath(0.4, 'top-right', W, H)
+    const end = sampleProgrammaticCornerPath(1, 'top-right', W, H)
+
+    expect(start.x).toBeCloseTo(W - 0.25, 1)
+    // Mid-path arcs downward and inward like a real hand lifting the top corner
+    expect(mid.y).toBeGreaterThan(40)
+    expect(mid.x).toBeLessThan(W * 0.7)
+    expect(end.x).toBeCloseTo(-W, 1)
+  })
+})
+
+describe('applyPaperCornerFrame (2D real-paper curl)', () => {
+  it('leaves the page flat at resting corner and clears cleanly at completion', () => {
+    const refs = createMockRefs()
+    const { colWidth: W, stageHeight: H } = mobileGeometry
+
+    applyPaperCornerFrame(
+      refs,
+      getCornerOrigin('top-right', W, H),
+      'top-right',
+      mobileGeometry,
+    )
     expect(refs.frontClipEl?.style.clipPath).toBe('none')
     expect(refs.flapClipEl?.style.opacity).toBe('0')
-    expect(refs.underShadowPathEl?.getAttribute('d')).toBe('')
 
-    applyBookTurnFrame(refs, 1, 'next', desktopGeometry)
+    applyPaperCornerFrame(
+      refs,
+      getCornerCompletionPoint('top-right', W, H),
+      'top-right',
+      mobileGeometry,
+    )
     expect(refs.flapClipEl?.style.opacity).toBe('0')
     expect(refs.flapCylinderPathEl?.getAttribute('d')).toBe('')
   })
 
-  it('peels along a curved multi-point Bezier arc from the top-right with mirrored back flap', () => {
+  it('follows arbitrary 2D cursor coordinates (up, down, diagonal) with full reflected paper flap', () => {
     const refs = createMockRefs()
 
-    applyBookTurnFrame(refs, 0.35, 'next', desktopGeometry)
-
-    const frontClip = refs.frontClipEl?.style.clipPath ?? ''
-    const flapClip = refs.flapClipEl?.style.clipPath ?? ''
-
-    // Multi-point Bezier curve has > 10 vertices along the curved crease
-    expect(frontClip.startsWith('polygon(')).toBe(true)
-    expect(frontClip.split(',').length).toBeGreaterThan(10)
-    expect(flapClip.startsWith('polygon(')).toBe(true)
-    expect(flapClip.split(',').length).toBeGreaterThan(10)
+    // Pull top-right corner down and left
+    applyPaperCornerFrame(refs, { x: 160, y: 240 }, 'top-right', mobileGeometry)
+    const downClip = refs.frontClipEl?.style.clipPath ?? ''
+    const downFlap = refs.flapClipEl?.style.clipPath ?? ''
+    expect(downClip.startsWith('polygon(')).toBe(true)
+    expect(downFlap.startsWith('polygon(')).toBe(true)
     expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
-
-    // Mirrored back face uses an exact 2D reflection matrix
     expect(refs.flapMirrorEl?.style.transform).toContain('matrix(')
 
-    // Cast shadow and cylindrical paper highlight paths are populated
-    expect(refs.underShadowPathEl?.getAttribute('d')).toContain('M ')
-    expect(refs.flapCylinderPathEl?.getAttribute('d')).toContain('M ')
-    expect(refs.flapDropShadowPathEl?.getAttribute('d')).toContain('M ')
+    // Pull the same corner upward instead — fold polygon must dynamically change
+    applyPaperCornerFrame(refs, { x: 160, y: -40 }, 'top-right', mobileGeometry)
+    const upClip = refs.frontClipEl?.style.clipPath ?? ''
+    expect(upClip).not.toBe(downClip)
+    expect(refs.flapEdgeRimPathEl?.getAttribute('d')).toContain('M ')
   })
 
-  it('peels symmetrically from the top-left corner on previous-page turns', () => {
+  it('peels symmetrically from top-left and bottom-left corners', () => {
     const refs = createMockRefs()
 
-    // At p=0, page is completely flat
-    applyBookTurnFrame(refs, 0, 'prev', mobileGeometry)
-    expect(refs.frontClipEl?.style.clipPath).toBe('none')
-    expect(refs.flapClipEl?.style.opacity).toBe('0')
-
-    // At p=0.25, top-left corner has lifted and curled down-right with mirrored back flap
-    applyBookTurnFrame(refs, 0.25, 'prev', mobileGeometry)
+    applyPaperCornerFrame(refs, { x: 220, y: 180 }, 'top-left', mobileGeometry)
     expect(refs.frontClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
-    expect(refs.flapClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
     expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
-    expect(refs.flapMirrorEl?.style.transform).toContain('matrix(')
 
-    // At p=1, current page has completely peeled away to reveal the previous surah
-    applyBookTurnFrame(refs, 1, 'prev', mobileGeometry)
-    expect(refs.flapClipEl?.style.opacity).toBe('0')
+    applyPaperCornerFrame(
+      refs,
+      { x: 220, y: 540 },
+      'bottom-left',
+      mobileGeometry,
+    )
+    expect(refs.frontClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
+    expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
   })
+})
 
-  it('runs a smooth dual-layer cross-slide in desktop slide mode without clipping', () => {
+describe('applyDesktopSlideFrame', () => {
+  it('runs a smooth dual-layer cross-slide without clipping', () => {
     const refs = createMockRefs()
 
-    applyBookTurnFrame(refs, 0, 'next', desktopGeometry, 0.14, 'slide')
+    applyDesktopSlideFrame(refs, 0, 'next', desktopGeometry)
     expect(Number(refs.frontClipEl?.style.opacity)).toBe(1)
     expect(Number(refs.underSheetEl?.style.opacity)).toBe(0)
 
-    applyBookTurnFrame(refs, 0.5, 'next', desktopGeometry, 0.14, 'slide')
+    applyDesktopSlideFrame(refs, 0.5, 'next', desktopGeometry)
     expect(refs.frontClipEl?.style.transform).toContain('translate3d(-')
     expect(refs.underSheetEl?.style.transform).toContain('translate3d(')
     expect(Number(refs.underSheetEl?.style.opacity)).toBeGreaterThan(0.5)
 
-    applyBookTurnFrame(refs, 1, 'next', desktopGeometry, 0.14, 'slide')
+    applyDesktopSlideFrame(refs, 1, 'next', desktopGeometry)
     expect(Number(refs.frontClipEl?.style.opacity)).toBe(0)
     expect(Number(refs.underSheetEl?.style.opacity)).toBe(1)
   })
 })
 
-describe('detectPageEdgeZone', () => {
-  it('activates only on the left and right edges and ignores the center', () => {
-    // Desktop column: left=384, width=672 (right=1056), edgeWidth=96
-    expect(detectPageEdgeZone(400, 384, 672)).toBe('left')
-    expect(detectPageEdgeZone(720, 384, 672)).toBeNull()
-    expect(detectPageEdgeZone(1040, 384, 672)).toBe('right')
-
-    // Mobile column: left=0, width=390, edgeWidth≈70
+describe('edge-zone and viewport helpers', () => {
+  it('activates only on left/right edges and ignores center', () => {
     expect(detectPageEdgeZone(24, 0, 390)).toBe('left')
     expect(detectPageEdgeZone(195, 0, 390)).toBeNull()
     expect(detectPageEdgeZone(365, 0, 390)).toBe('right')
   })
-})
 
-describe('isMobileBookViewport', () => {
-  it('enables 3D curved peel only on mobile viewports (< 768px)', () => {
+  it('enables 3D paper curl only on mobile viewports (< 768px)', () => {
     expect(isMobileBookViewport(390)).toBe(true)
     expect(isMobileBookViewport(767)).toBe(true)
     expect(isMobileBookViewport(768)).toBe(false)

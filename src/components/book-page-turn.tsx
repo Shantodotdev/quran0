@@ -7,6 +7,13 @@ import type { QuranSurah, QuranVerse } from '#/data/quran/types'
 
 export type BookTurnDirection = 'next' | 'prev'
 export type BookTurnMode = 'peel' | 'slide'
+export type PaperCorner =
+  'top-right' | 'bottom-right' | 'top-left' | 'bottom-left'
+
+export interface Point2D {
+  x: number
+  y: number
+}
 
 export interface BookStageGeometry {
   stageTop: number
@@ -35,9 +42,8 @@ export interface BookTurnSession {
   id: number
   mode: BookTurnMode
   direction: BookTurnDirection
+  corner: PaperCorner
   geometry: BookStageGeometry
-  /** Vertical drag origin ratio (0 = top, 1 = bottom). Defaults near top (0.14). */
-  grabYRatio: number
   /** Target surah resting underneath / sliding in */
   underSheet: BookSheetSlice
   /** Current surah peeling away ('peel') or sliding out ('slide') */
@@ -69,14 +75,153 @@ export interface BookTurnDomRefs {
   flapCylinderPathEl: SVGPathElement | null
   /** SVG linearGradient for the cylindrical paper highlight */
   flapCylinderGradEl: SVGLinearGradientElement | null
+  /** SVG path for a subtle soft paper rim along the curled page silhouette */
+  flapEdgeRimPathEl: SVGPathElement | null
 }
 
-interface Point {
-  x: number
-  y: number
+const CURVE_SAMPLES = 12
+
+/**
+ * Returns the page-local coordinates of a paper corner.
+ */
+export function getCornerOrigin(
+  corner: PaperCorner,
+  W: number,
+  H: number,
+): Point2D {
+  switch (corner) {
+    case 'top-right':
+      return { x: W, y: 0 }
+    case 'bottom-right':
+      return { x: W, y: H }
+    case 'top-left':
+      return { x: 0, y: 0 }
+    case 'bottom-left':
+      return { x: 0, y: H }
+  }
 }
 
-const CURVE_SAMPLES = 10
+/**
+ * Returns the target page-local position where the corner fully clears the
+ * opposite spine so 100% of the page is turned cleanly.
+ */
+export function getCornerCompletionPoint(
+  corner: PaperCorner,
+  W: number,
+  H: number,
+): Point2D {
+  switch (corner) {
+    case 'top-right':
+      return { x: -W, y: 0 }
+    case 'bottom-right':
+      return { x: -W, y: H }
+    case 'top-left':
+      return { x: 2 * W, y: 0 }
+    case 'bottom-left':
+      return { x: 2 * W, y: H }
+  }
+}
+
+/**
+ * Clamps a pulled corner point `p` against the two physical book-spine circles
+ * so the sheet stretches realistically against its binding without detaching
+ * or inverting—whether pulled up, down, left, right, or in circles.
+ */
+export function constrainCornerToSpine(
+  raw: Point2D,
+  corner: PaperCorner,
+  W: number,
+  H: number,
+): Point2D {
+  const isRightCorner = corner === 'top-right' || corner === 'bottom-right'
+  const isTopCorner = corner === 'top-right' || corner === 'top-left'
+
+  let x = raw.x
+  let y = raw.y
+
+  // Keep the pulled corner on the inward side of its resting edge
+  if (isRightCorner) {
+    if (x > W - 0.25) x = W - 0.25
+  } else {
+    if (x < 0.25) x = 0.25
+  }
+
+  // Spine lies on the opposite vertical edge of the page
+  const spineX = isRightCorner ? 0 : W
+  const nearSpineY = isTopCorner ? 0 : H
+  const farSpineY = isTopCorner ? H : 0
+
+  // Constraint 1: distance to the same-height spine anchor <= W
+  const dx1 = x - spineX
+  const dy1 = y - nearSpineY
+  const dist1 = Math.hypot(dx1, dy1)
+  if (dist1 > W && dist1 > 1e-4) {
+    const scale = W / dist1
+    x = spineX + dx1 * scale
+    y = nearSpineY + dy1 * scale
+  }
+
+  // Constraint 2: distance to the opposite-height spine anchor <= page diagonal
+  const diag = Math.hypot(W, H)
+  const dx2 = x - spineX
+  const dy2 = y - farSpineY
+  const dist2 = Math.hypot(dx2, dy2)
+  if (dist2 > diag && dist2 > 1e-4) {
+    const scale = diag / dist2
+    x = spineX + dx2 * scale
+    y = farSpineY + dy2 * scale
+  }
+
+  return { x, y }
+}
+
+/**
+ * Evaluates a natural human-hand curved path for programmatic page turns
+ * (e.g., clicking Previous/Next), lifting the top corner gently down-and-across
+ * before sweeping smoothly off the opposite spine.
+ */
+export function sampleProgrammaticCornerPath(
+  t: number,
+  corner: PaperCorner,
+  W: number,
+  H: number,
+): Point2D {
+  const u = Math.max(0, Math.min(1, t))
+  const isRight = corner === 'top-right' || corner === 'bottom-right'
+  const isTop = corner === 'top-right' || corner === 'top-left'
+  const sagSign = isTop ? 1 : -1
+  const baseY = isTop ? 0 : H
+
+  // Cubic Bezier control points describing a natural hand turning a soft page
+  const p0: Point2D = { x: isRight ? W : 0, y: baseY }
+  const p1: Point2D = {
+    x: isRight ? W * 0.42 : W * 0.58,
+    y: baseY + sagSign * H * 0.24,
+  }
+  const p2: Point2D = {
+    x: isRight ? -W * 0.45 : W * 1.45,
+    y: baseY + sagSign * H * 0.16,
+  }
+  const p3 = getCornerCompletionPoint(corner, W, H)
+
+  const inv = 1 - u
+  const inv2 = inv * inv
+  const u2 = u * u
+  const raw: Point2D = {
+    x:
+      inv2 * inv * p0.x +
+      3 * inv2 * u * p1.x +
+      3 * inv * u2 * p2.x +
+      u2 * u * p3.x,
+    y:
+      inv2 * inv * p0.y +
+      3 * inv2 * u * p1.y +
+      3 * inv * u2 * p2.y +
+      u2 * u * p3.y,
+  }
+
+  return constrainCornerToSpine(raw, corner, W, H)
+}
 
 /**
  * Measures the active reading column inside <main> and the full viewport stage
@@ -226,13 +371,13 @@ export function createTopSheetSlice(
  * Clips a convex polygon against half-plane (p.x * nx + p.y * ny <= limit).
  */
 function clipPolygonHalfPlane(
-  poly: Array<Point>,
+  poly: Array<Point2D>,
   nx: number,
   ny: number,
   limit: number,
-): Array<Point> {
+): Array<Point2D> {
   if (poly.length === 0) return []
-  const output: Array<Point> = []
+  const output: Array<Point2D> = []
 
   for (let i = 0; i < poly.length; i++) {
     const curr = poly[i]
@@ -259,7 +404,7 @@ function clipPolygonHalfPlane(
   return output
 }
 
-function reflectPoint(p: Point, nx: number, ny: number, c: number): Point {
+function reflectPoint(p: Point2D, nx: number, ny: number, c: number): Point2D {
   const d = p.x * nx + p.y * ny - c
   return {
     x: p.x - 2 * d * nx,
@@ -268,12 +413,12 @@ function reflectPoint(p: Point, nx: number, ny: number, c: number): Point {
 }
 
 function sampleQuadBezier(
-  a: Point,
-  ctrl: Point,
-  b: Point,
+  a: Point2D,
+  ctrl: Point2D,
+  b: Point2D,
   steps: number,
-): Array<Point> {
-  const pts: Array<Point> = []
+): Array<Point2D> {
+  const pts: Array<Point2D> = []
   for (let i = 0; i <= steps; i++) {
     const t = i / steps
     const inv = 1 - t
@@ -288,28 +433,27 @@ function sampleQuadBezier(
 /**
  * Replaces the straight edge on line (x*nx + y*ny = c) inside a clipped
  * convex polygon with a softly bowed quadratic Bezier arc so the paper crease
- * curves naturally instead of folding like sharp origami.
+ * bends organically like flexible paper instead of sharp origami.
  */
 function bowPolygonCreaseEdge(
-  poly: Array<Point>,
+  poly: Array<Point2D>,
   nx: number,
   ny: number,
   c: number,
   bowAmount: number,
-): { polygon: Array<Point>; a: Point; b: Point; ctrl: Point } | null {
+): { polygon: Array<Point2D>; a: Point2D; b: Point2D; ctrl: Point2D } | null {
   if (poly.length < 3) return null
 
   const onLineIndices: Array<number> = []
   for (let i = 0; i < poly.length; i++) {
     const d = Math.abs(poly[i].x * nx + poly[i].y * ny - c)
-    if (d < 0.75) {
+    if (d < 1.0) {
       onLineIndices.push(i)
     }
   }
 
   if (onLineIndices.length < 2) return null
 
-  // Find the consecutive edge (i -> next) lying on the fold line
   let edgeStart = -1
   let edgeEnd = -1
   for (const idx of onLineIndices) {
@@ -327,22 +471,20 @@ function bowPolygonCreaseEdge(
   const b = poly[edgeEnd]
   const midX = (a.x + b.x) * 0.5
   const midY = (a.y + b.y) * 0.5
-  const ctrl: Point = {
+  const ctrl: Point2D = {
     x: midX + nx * bowAmount,
     y: midY + ny * bowAmount,
   }
 
   const arc = sampleQuadBezier(a, ctrl, b, CURVE_SAMPLES)
-  const curved: Array<Point> = []
+  const curved: Array<Point2D> = []
 
-  // Traverse all vertices in order, splicing the curved arc between edgeStart and edgeEnd
   for (let i = 0; i < poly.length; i++) {
     if (i === edgeStart) {
       for (const pt of arc) {
         curved.push(pt)
       }
     } else if (i === edgeEnd) {
-      // Already included as the final point of `arc`
       continue
     } else {
       curved.push(poly[i])
@@ -352,11 +494,11 @@ function bowPolygonCreaseEdge(
   return { polygon: curved, a, b, ctrl }
 }
 
-function toCssPolygon(pts: Array<Point>): string {
+function toCssPolygon(pts: Array<Point2D>): string {
   return `polygon(${pts.map((p) => `${p.x.toFixed(1)}px ${p.y.toFixed(1)}px`).join(', ')})`
 }
 
-function toSvgPath(pts: Array<Point>): string {
+function toSvgPath(pts: Array<Point2D>): string {
   if (pts.length === 0) return ''
   const [first, ...rest] = pts
   return `M ${first.x.toFixed(1)} ${first.y.toFixed(1)} ${rest.map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')} Z`
@@ -377,50 +519,55 @@ function setLinearGradientCoords(
 }
 
 /**
- * Applies a single frame of the soft, curvy paper page-peel directly to DOM
- * and SVG refs at 60/120fps without triggering React re-renders.
- *
- * Progress `p` runs from 0 (resting flat on current page) to 1 (turn complete).
- * - 'next': peels smoothly from the top-right corner toward the bottom-left.
- * - 'prev': peels smoothly from the top-left corner toward the bottom-right.
+ * Applies a single frame of the desktop dual-layer smooth horizontal cross-slide.
  */
-export function applyBookTurnFrame(
+export function applyDesktopSlideFrame(
   refs: BookTurnDomRefs,
   progress: number,
   direction: BookTurnDirection,
   geometry: BookStageGeometry,
-  grabYRatio = 0.14,
-  mode: BookTurnMode = 'peel',
 ) {
   const u = Math.max(0, Math.min(1, progress))
+  const travel = Math.min(220, Math.max(140, geometry.colWidth * 0.28))
+  const sign = direction === 'next' ? 1 : -1
 
-  if (mode === 'slide') {
-    // Smooth, unclipped dual-layer horizontal glide for desktop:
-    // outgoing surah glides smoothly out while incoming surah glides smoothly in.
-    const travel = Math.min(220, Math.max(140, geometry.colWidth * 0.28))
-    const sign = direction === 'next' ? 1 : -1
+  const outX = -sign * travel * u
+  const outOpacity = Math.max(0, Math.pow(1 - u, 1.45))
 
-    const outX = -sign * travel * u
-    const outOpacity = Math.max(0, Math.pow(1 - u, 1.45))
+  const inX = sign * travel * (1 - u)
+  const inOpacity = Math.min(1, Math.pow(u, 0.7))
 
-    const inX = sign * travel * (1 - u)
-    const inOpacity = Math.min(1, Math.pow(u, 0.7))
-
-    if (refs.frontClipEl) {
-      refs.frontClipEl.style.clipPath = 'none'
-      refs.frontClipEl.style.transform = `translate3d(${outX.toFixed(1)}px, 0, 0)`
-      refs.frontClipEl.style.opacity = outOpacity.toFixed(3)
-    }
-
-    if (refs.underSheetEl) {
-      refs.underSheetEl.style.transform = `translate3d(${inX.toFixed(1)}px, 0, 0)`
-      refs.underSheetEl.style.opacity = inOpacity.toFixed(3)
-    }
-
-    return
+  if (refs.frontClipEl) {
+    refs.frontClipEl.style.clipPath = 'none'
+    refs.frontClipEl.style.transform = `translate3d(${outX.toFixed(1)}px, 0, 0)`
+    refs.frontClipEl.style.opacity = outOpacity.toFixed(3)
   }
 
-  // Ensure slide transforms are neutral during mobile curved peel mode
+  if (refs.underSheetEl) {
+    refs.underSheetEl.style.transform = `translate3d(${inX.toFixed(1)}px, 0, 0)`
+    refs.underSheetEl.style.opacity = inOpacity.toFixed(3)
+  }
+}
+
+/**
+ * Applies a single frame of true 2D physical paper curl physics directly to DOM
+ * and SVG refs at 60/120fps.
+ *
+ * The held corner `cornerPos` (in page-local coords) can move freely in any
+ * direction—up, down, left, right, or diagonally—and the fold crease is the
+ * exact perpendicular bisector between the resting corner and `cornerPos`,
+ * constrained by the physical book spine.
+ */
+export function applyPaperCornerFrame(
+  refs: BookTurnDomRefs,
+  rawCornerPos: Point2D,
+  corner: PaperCorner,
+  geometry: BookStageGeometry,
+) {
+  const W = geometry.colWidth
+  const H = geometry.stageHeight
+  const ox = geometry.colLeft
+
   if (refs.underSheetEl) {
     refs.underSheetEl.style.transform = ''
     refs.underSheetEl.style.opacity = '1'
@@ -429,10 +576,6 @@ export function applyBookTurnFrame(
     refs.frontClipEl.style.transform = ''
     refs.frontClipEl.style.opacity = '1'
   }
-
-  const W = geometry.colWidth
-  const H = geometry.stageHeight
-  const ox = geometry.colLeft
 
   const clearOverlayPaths = () => {
     if (refs.flapClipEl) {
@@ -445,9 +588,18 @@ export function applyBookTurnFrame(
       refs.flapDropShadowPathEl.setAttribute('d', '')
     }
     if (refs.flapCylinderPathEl) refs.flapCylinderPathEl.setAttribute('d', '')
+    if (refs.flapEdgeRimPathEl) refs.flapEdgeRimPathEl.setAttribute('d', '')
   }
 
-  if (u <= 0.002) {
+  const origin = getCornerOrigin(corner, W, H)
+  const constrained = constrainCornerToSpine(rawCornerPos, corner, W, H)
+
+  const vx = origin.x - constrained.x
+  const vy = origin.y - constrained.y
+  const pullDist = Math.hypot(vx, vy)
+
+  // Resting flat
+  if (pullDist < 1.5) {
     if (refs.frontClipEl) {
       refs.frontClipEl.style.clipPath = 'none'
     }
@@ -455,7 +607,34 @@ export function applyBookTurnFrame(
     return
   }
 
-  if (u >= 0.998) {
+  // Unit normal pointing from the pulled corner back toward its resting corner
+  const nx = vx / pullDist
+  const ny = vy / pullDist
+
+  // Exact perpendicular bisector of origin and constrained corner
+  const midX = (origin.x + constrained.x) * 0.5
+  const midY = (origin.y + constrained.y) * 0.5
+  const c = midX * nx + midY * ny
+
+  const pageRect: Array<Point2D> = [
+    { x: 0, y: 0 },
+    { x: W, y: 0 },
+    { x: W, y: H },
+    { x: 0, y: H },
+  ]
+
+  // Normalized progress indicator (0 = resting, 1 = completely turned past spine)
+  const isRight = corner === 'top-right' || corner === 'bottom-right'
+  const horizontalProgress = isRight
+    ? Math.max(0, Math.min(1, (W - constrained.x) / (2 * W)))
+    : Math.max(0, Math.min(1, constrained.x / (2 * W)))
+
+  // Split page rectangle along the exact perpendicular bisector fold line
+  const unpeeledRaw = clipPolygonHalfPlane(pageRect, nx, ny, c)
+  const peeledAll = clipPolygonHalfPlane(pageRect, -nx, -ny, -c)
+
+  // Completely peeled off the opposite spine
+  if (unpeeledRaw.length < 3 || horizontalProgress >= 0.996) {
     if (refs.frontClipEl) {
       refs.frontClipEl.style.clipPath = 'polygon(0 0, 0 0, 0 0)'
     }
@@ -463,71 +642,42 @@ export function applyBookTurnFrame(
     return
   }
 
-  // Diagonal peel angle tilted from the top corner so the top always opens
-  // first with a graceful, natural arc; adapts gently to where the user grabbed.
-  const clampedGrab = Math.max(0, Math.min(1, grabYRatio))
-  const startTiltDeg = 33 - clampedGrab * 15 // ~31deg from top, ~18deg from bottom
-  const tiltDeg = startTiltDeg * (1 - 0.48 * u)
-  const phi = (tiltDeg * Math.PI) / 180
-
-  // Unit normal pointing toward the peeling top corner:
-  // 'next' -> up-right (+cos, -sin); 'prev' -> up-left (-cos, -sin).
-  const dirSign = direction === 'next' ? 1 : -1
-  const nx = dirSign * Math.cos(phi)
-  const ny = -Math.sin(phi)
-
-  const pageRect: Array<Point> = [
-    { x: 0, y: 0 },
-    { x: W, y: 0 },
-    { x: W, y: H },
-    { x: 0, y: H },
-  ]
-
-  // Project rectangle extremes onto normal so u=0 touches the peeling top corner
-  // and u=1 cleanly clears the opposite bottom corner.
-  const projections = pageRect.map((pt) => pt.x * nx + pt.y * ny)
-  const sMax = Math.max(...projections)
-  const sMin = Math.min(...projections)
-  const c = sMax - u * (sMax - sMin)
-
-  // Gentle organic curve arch along the fold line (peaks mid-turn, zero at endpoints)
-  const arcBell = Math.sin(u * Math.PI)
-  const bow = Math.min(26, W * 0.042) * arcBell
-
-  // 1. Unpeeled remaining front sheet of topSheet (page-local coordinates)
-  const unpeeledRaw = clipPolygonHalfPlane(pageRect, nx, ny, c)
-  const unpeeledCurved = bowPolygonCreaseEdge(unpeeledRaw, nx, ny, c, bow)
-
-  if (refs.frontClipEl) {
-    if (unpeeledCurved) {
-      refs.frontClipEl.style.clipPath = toCssPolygon(unpeeledCurved.polygon)
-    } else if (unpeeledRaw.length >= 3) {
-      refs.frontClipEl.style.clipPath = toCssPolygon(unpeeledRaw)
-    } else {
-      refs.frontClipEl.style.clipPath = 'polygon(0 0, 0 0, 0 0)'
+  if (peeledAll.length < 3) {
+    if (refs.frontClipEl) {
+      refs.frontClipEl.style.clipPath = 'none'
     }
-  }
-
-  // 2. Peeled portion bounded to a realistic soft paper curl width so it rolls
-  // gracefully like flexible paper rather than stretching flat across the screen
-  const maxCurlWidth = Math.min(W * 0.56, geometry.isWide ? 280 : 210)
-  const peeledAll = clipPolygonHalfPlane(pageRect, -nx, -ny, -c)
-  const peeledStrip = clipPolygonHalfPlane(peeledAll, nx, ny, c + maxCurlWidth)
-
-  if (peeledStrip.length < 3 || !unpeeledCurved) {
     clearOverlayPaths()
     return
   }
 
-  // Reflect peeled strip across the fold line into full-viewport stage coordinates
-  // so on desktop the curved flap swings freely past the left column edge unclipped.
-  const reflectedRaw = peeledStrip.map((pt) => {
+  // Organic soft paper arch along the fold crease (peaks mid-turn, gentle near corners)
+  const liftBell = Math.sin(
+    Math.max(0, Math.min(1, horizontalProgress)) * Math.PI,
+  )
+  const bow =
+    Math.min(20, pullDist * 0.045, W * 0.04) * (0.35 + 0.65 * liftBell)
+
+  // 1. Unpeeled front sheet of current page (page-local coordinates)
+  const unpeeledCurved = bowPolygonCreaseEdge(unpeeledRaw, nx, ny, c, bow)
+
+  if (refs.frontClipEl) {
+    refs.frontClipEl.style.clipPath = toCssPolygon(
+      unpeeledCurved ? unpeeledCurved.polygon : unpeeledRaw,
+    )
+  }
+
+  if (!unpeeledCurved) {
+    clearOverlayPaths()
+    return
+  }
+
+  // 2. Reflect the FULL peeled polygon across the fold line so the actual paper
+  // corner tip sits right at the user's pulled point (never chopped into a band!)
+  const reflectedRaw = peeledAll.map((pt) => {
     const r = reflectPoint(pt, nx, ny, c)
     return { x: r.x + ox, y: r.y }
   })
 
-  // Apply the exact same curved Bezier arc along the fold edge (in stage coords)
-  // so front page and curled back flap meet with 0px seam!
   const cStage = c + ox * nx
   const reflectedCurved = bowPolygonCreaseEdge(
     reflectedRaw,
@@ -538,16 +688,20 @@ export function applyBookTurnFrame(
   )
   const flapPoly = reflectedCurved ? reflectedCurved.polygon : reflectedRaw
 
-  // Softly fade the trailing roll only right as it starts/finishes
+  // Keep full richness through the turn, softening only in the final 8% near the spine
   const edgeFade =
-    u < 0.05 ? u / 0.05 : u > 0.9 ? Math.max(0, (1 - u) / 0.1) : 1
+    pullDist < 10
+      ? pullDist / 10
+      : horizontalProgress > 0.92
+        ? Math.max(0, (1 - horizontalProgress) / 0.08)
+        : 1
 
   if (refs.flapClipEl) {
     refs.flapClipEl.style.clipPath = toCssPolygon(flapPoly)
     refs.flapClipEl.style.opacity = edgeFade.toFixed(3)
   }
 
-  // Exact 2D reflection matrix for the translucent mirrored reverse side of the page
+  // Exact 2D reflection matrix for translucent reverse page bleed-through
   if (refs.flapMirrorEl) {
     const a = 1 - 2 * nx * nx
     const b = -2 * nx * ny
@@ -557,14 +711,17 @@ export function applyBookTurnFrame(
     refs.flapMirrorEl.style.transform = `matrix(${a.toFixed(5)}, ${b.toFixed(5)}, ${b.toFixed(5)}, ${d.toFixed(5)}, ${tx.toFixed(2)}, ${ty.toFixed(2)})`
   }
 
-  // Compute the fold line midpoint in stage coordinates for directional lighting
+  // Compute crease midpoint & physical flap depth in stage coordinates
   const foldA = { x: unpeeledCurved.a.x + ox, y: unpeeledCurved.a.y }
   const foldB = { x: unpeeledCurved.b.x + ox, y: unpeeledCurved.b.y }
   const foldMidX = (foldA.x + foldB.x) * 0.5 + nx * bow * 0.5
   const foldMidY = (foldA.y + foldB.y) * 0.5 + ny * bow * 0.5
 
-  // 3. Cylindrical paper highlight & crease shading across the curved curled flap
-  const curlVisualDepth = Math.min(maxCurlWidth, 160 + arcBell * 80)
+  // Actual geometric distance from crease to the held corner tip
+  const flapDepth = Math.max(32, pullDist * 0.5)
+  const curlRadius = Math.min(flapDepth, 150 + liftBell * 90)
+
+  // 3. Cylindrical 3D paper highlight & curved fold shading across the curled back
   if (refs.flapCylinderPathEl) {
     refs.flapCylinderPathEl.setAttribute('d', toSvgPath(flapPoly))
     refs.flapCylinderPathEl.setAttribute('opacity', edgeFade.toFixed(3))
@@ -572,14 +729,20 @@ export function applyBookTurnFrame(
       refs.flapCylinderGradEl,
       foldMidX,
       foldMidY,
-      foldMidX - nx * curlVisualDepth,
-      foldMidY - ny * curlVisualDepth,
+      foldMidX - nx * curlRadius,
+      foldMidY - ny * curlRadius,
     )
   }
 
-  // 4. Soft curved cast shadow on the revealed under-page (hugging the peeled side of L)
-  const underShadowWidth = 42 + arcBell * 48
-  const stageRect: Array<Point> = pageRect.map((pt) => ({
+  // Subtle paper rim outline along the curled sheet so dark/light themes read crisply
+  if (refs.flapEdgeRimPathEl) {
+    refs.flapEdgeRimPathEl.setAttribute('d', toSvgPath(flapPoly))
+    refs.flapEdgeRimPathEl.setAttribute('opacity', (edgeFade * 0.45).toFixed(3))
+  }
+
+  // 4. Soft directional shadow cast onto the revealed next/prev page underneath
+  const underShadowWidth = Math.min(flapDepth * 0.85, 36 + liftBell * 58)
+  const stageRect: Array<Point2D> = pageRect.map((pt) => ({
     x: pt.x + ox,
     y: pt.y,
   }))
@@ -606,7 +769,7 @@ export function applyBookTurnFrame(
     )
     refs.underShadowPathEl.setAttribute(
       'opacity',
-      (edgeFade * (0.55 + arcBell * 0.45)).toFixed(3),
+      (edgeFade * (0.5 + liftBell * 0.5)).toFixed(3),
     )
     setLinearGradientCoords(
       refs.underShadowGradEl,
@@ -617,8 +780,8 @@ export function applyBookTurnFrame(
     )
   }
 
-  // 5. Subtle curl-up shading right on the front page before it bends over
-  const frontBendWidth = 28 + arcBell * 24
+  // 5. Subtle curl-up shading right on the front page right before it bends over
+  const frontBendWidth = Math.min(48, 18 + liftBell * 26)
   const frontBendRaw = clipPolygonHalfPlane(
     clipPolygonHalfPlane(stageRect, nx, ny, cStage),
     -nx,
@@ -640,7 +803,7 @@ export function applyBookTurnFrame(
     )
     refs.frontBendPathEl.setAttribute(
       'opacity',
-      (edgeFade * (0.4 + arcBell * 0.6)).toFixed(3),
+      (edgeFade * (0.4 + liftBell * 0.55)).toFixed(3),
     )
     setLinearGradientCoords(
       refs.frontBendGradEl,
@@ -651,45 +814,41 @@ export function applyBookTurnFrame(
     )
   }
 
-  // 6. Floating drop shadow cast by the curled flap onto the page underneath it
-  const flapShadowOffset = 18 + arcBell * 26
+  // 6. Floating 3D drop shadow projected by the lifted curled paper onto the book
+  const flapShadowOffset = 10 + liftBell * 24
   const shiftedFlapShadow = flapPoly.map((pt) => ({
     x: pt.x - nx * flapShadowOffset,
-    y: pt.y - ny * flapShadowOffset,
+    y: pt.y - ny * flapShadowOffset + 6 * liftBell,
   }))
   if (refs.flapDropShadowPathEl) {
     refs.flapDropShadowPathEl.setAttribute('d', toSvgPath(shiftedFlapShadow))
     refs.flapDropShadowPathEl.setAttribute(
       'opacity',
-      (edgeFade * (0.35 + arcBell * 0.5)).toFixed(3),
+      (edgeFade * (0.38 + liftBell * 0.45)).toFixed(3),
     )
     setLinearGradientCoords(
       refs.flapDropShadowGradEl,
       foldMidX,
       foldMidY,
-      foldMidX - nx * (curlVisualDepth + flapShadowOffset),
-      foldMidY - ny * (curlVisualDepth + flapShadowOffset),
+      foldMidX - nx * (flapDepth + flapShadowOffset),
+      foldMidY - ny * (flapDepth + flapShadowOffset),
     )
   }
 }
 
 interface BookPageTurnOverlayProps {
   session: BookTurnSession
-  initialProgress: number
   onRefsReady: (refs: BookTurnDomRefs) => void
 }
 
 /**
- * Full-viewport soft curved page-peel overlay rendered via portal.
- *
- * Peels like a real flexible paper sheet opening from the top-right corner
- * with a curved Bezier crease, cylindrical paper highlight, subtle mirrored
- * page translucency, and floating directional shadows—never clipped at the
- * narrow desktop column boundary.
+ * Full-viewport overlay rendered via portal:
+ * - Mobile (`mode === 'peel'`): true 2D physical paper curl that follows your
+ *   finger/mouse in any direction with realistic spine constraints and lighting.
+ * - Desktop (`mode === 'slide'`): smooth, unclipped dual-layer cross-slide.
  */
 export function BookPageTurnOverlay({
   session,
-  initialProgress,
   onRefsReady,
 }: BookPageTurnOverlayProps) {
   const underSheetRef = useRef<HTMLDivElement>(null)
@@ -704,6 +863,7 @@ export function BookPageTurnOverlay({
   const flapDropShadowGradRef = useRef<SVGLinearGradientElement>(null)
   const flapCylinderPathRef = useRef<SVGPathElement>(null)
   const flapCylinderGradRef = useRef<SVGLinearGradientElement>(null)
+  const flapEdgeRimPathRef = useRef<SVGPathElement>(null)
 
   useEffect(() => {
     const refs: BookTurnDomRefs = {
@@ -719,17 +879,10 @@ export function BookPageTurnOverlay({
       flapDropShadowGradEl: flapDropShadowGradRef.current,
       flapCylinderPathEl: flapCylinderPathRef.current,
       flapCylinderGradEl: flapCylinderGradRef.current,
+      flapEdgeRimPathEl: flapEdgeRimPathRef.current,
     }
-    applyBookTurnFrame(
-      refs,
-      initialProgress,
-      session.direction,
-      session.geometry,
-      session.grabYRatio,
-      session.mode,
-    )
     onRefsReady(refs)
-  }, [session, initialProgress, onRefsReady])
+  }, [session, onRefsReady])
 
   if (typeof document === 'undefined') {
     return null
@@ -801,7 +954,7 @@ export function BookPageTurnOverlay({
           <BookSheetContent slice={underSheet} />
         </div>
 
-        {/* Layer 2: Cast shadow on revealed page + floating shadow under curled flap */}
+        {/* Layer 2: Cast shadow on revealed page underneath the bend */}
         <svg
           className="pointer-events-none absolute inset-0 h-full w-full"
           width={geometry.stageWidth}
@@ -813,8 +966,8 @@ export function BookPageTurnOverlay({
               id={`book-under-shadow-${gradSuffix}`}
               gradientUnits="userSpaceOnUse"
             >
-              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.42)" />
-              <stop offset="35%" stopColor="rgba(0, 0, 0, 0.16)" />
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.46)" />
+              <stop offset="32%" stopColor="rgba(0, 0, 0, 0.18)" />
               <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
             </linearGradient>
           </defs>
@@ -824,7 +977,7 @@ export function BookPageTurnOverlay({
           />
         </svg>
 
-        {/* Layer 3: Unpeeled front face of the peeling page, clipped along curved crease */}
+        {/* Layer 3: Unpeeled front face of the peeling page */}
         <div
           ref={frontClipRef}
           className="absolute top-0 bottom-0 overflow-hidden bg-(--app-bg) will-change-[clip-path]"
@@ -838,7 +991,7 @@ export function BookPageTurnOverlay({
           <BookSheetContent slice={topSheet} />
         </div>
 
-        {/* Layer 4: Subtle front curl-up bend shading + floating shadow under curled flap */}
+        {/* Layer 4: Front curl-up bend shading + floating drop shadow under curled sheet */}
         <svg
           className="pointer-events-none absolute inset-0 h-full w-full"
           width={geometry.stageWidth}
@@ -850,8 +1003,8 @@ export function BookPageTurnOverlay({
               id={`book-front-bend-${gradSuffix}`}
               gradientUnits="userSpaceOnUse"
             >
-              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.2)" />
-              <stop offset="45%" stopColor="rgba(0, 0, 0, 0.05)" />
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.22)" />
+              <stop offset="45%" stopColor="rgba(0, 0, 0, 0.06)" />
               <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
             </linearGradient>
             <linearGradient
@@ -859,7 +1012,7 @@ export function BookPageTurnOverlay({
               id={`book-flap-shadow-${gradSuffix}`}
               gradientUnits="userSpaceOnUse"
             >
-              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.3)" />
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.34)" />
               <stop offset="55%" stopColor="rgba(0, 0, 0, 0.14)" />
               <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
             </linearGradient>
@@ -874,7 +1027,7 @@ export function BookPageTurnOverlay({
           />
         </svg>
 
-        {/* Layer 5: Curled-over soft paper back flap (full-viewport unclipped!) */}
+        {/* Layer 5: Full physical curled-over back face of the paper sheet */}
         <div
           ref={flapClipRef}
           className="absolute inset-0 bg-(--app-surface) will-change-[clip-path,opacity]"
@@ -890,7 +1043,7 @@ export function BookPageTurnOverlay({
           >
             <div
               ref={flapMirrorRef}
-              className="h-full w-full opacity-[0.16] will-change-transform"
+              className="h-full w-full opacity-[0.17] will-change-transform"
               style={{
                 transformOrigin: '0 0',
                 paddingLeft: `${geometry.padLeft}px`,
@@ -902,7 +1055,7 @@ export function BookPageTurnOverlay({
           </div>
         </div>
 
-        {/* Layer 6: Cylindrical 3D paper highlight & curved roll shading on top of flap */}
+        {/* Layer 6: Cylindrical 3D paper curve highlight + crisp soft sheet rim */}
         <svg
           className="pointer-events-none absolute inset-0 h-full w-full"
           width={geometry.stageWidth}
@@ -914,17 +1067,22 @@ export function BookPageTurnOverlay({
               id={`book-flap-cyl-${gradSuffix}`}
               gradientUnits="userSpaceOnUse"
             >
-              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.24)" />
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.28)" />
               <stop offset="10%" stopColor="rgba(255, 255, 255, 0.24)" />
-              <stop offset="24%" stopColor="rgba(255, 255, 255, 0.1)" />
-              <stop offset="52%" stopColor="rgba(0, 0, 0, 0.04)" />
-              <stop offset="84%" stopColor="rgba(0, 0, 0, 0.14)" />
-              <stop offset="100%" stopColor="rgba(0, 0, 0, 0.26)" />
+              <stop offset="26%" stopColor="rgba(255, 255, 255, 0.08)" />
+              <stop offset="60%" stopColor="rgba(0, 0, 0, 0.04)" />
+              <stop offset="100%" stopColor="rgba(0, 0, 0, 0.14)" />
             </linearGradient>
           </defs>
           <path
             ref={flapCylinderPathRef}
             fill={`url(#book-flap-cyl-${gradSuffix})`}
+          />
+          <path
+            ref={flapEdgeRimPathRef}
+            fill="none"
+            stroke="var(--app-border)"
+            strokeWidth="1"
           />
         </svg>
       </div>
