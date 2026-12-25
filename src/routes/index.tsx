@@ -1,7 +1,11 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
-import { getAllSurahs, getSurahsByLearningOrder } from '#/data/quran/quran-data'
+import {
+  getAllSurahs,
+  getSurahsByLearningOrder,
+  prefetchSurah,
+} from '#/data/quran/quran-data'
 import { SurahRow } from '#/components/surah-row'
 
 export const Route = createFileRoute('/')({ component: Home })
@@ -22,6 +26,24 @@ function Home() {
 
     return getAllSurahs()
   }, [sortMode])
+
+  // Warm the top surahs in idle time so the very first click opens with zero delay.
+  useEffect(() => {
+    const topIds = surahs.slice(0, 3).map((s) => s.id)
+    const warm = () => {
+      for (const id of topIds) {
+        void prefetchSurah(id)
+      }
+    }
+
+    if ('requestIdleCallback' in window) {
+      const id = window.requestIdleCallback(warm, { timeout: 1200 })
+      return () => window.cancelIdleCallback(id)
+    }
+
+    const timer = globalThis.setTimeout(warm, 300)
+    return () => globalThis.clearTimeout(timer)
+  }, [surahs])
 
   return (
     <>

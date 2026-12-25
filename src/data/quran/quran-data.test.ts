@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 
 import {
   getAllSurahs,
+  getCachedVersesBySurah,
   getSurahById,
   getSurahsByLearningOrder,
   getVersesBySurah,
+  prefetchSurah,
 } from './quran-data'
 
 describe('Quran data access', () => {
@@ -34,7 +36,7 @@ describe('Quran data access', () => {
     expect(original[0]?.id).toBe(1)
   })
 
-  it('loads the requested surah verse chunk', async () => {
+  it('loads and caches the requested surah verse chunk', async () => {
     const verses = await getVersesBySurah(1)
 
     expect(verses).toHaveLength(7)
@@ -42,5 +44,15 @@ describe('Quran data access', () => {
       verseKey: '1:1',
       transliterationEn: 'Bismil laahir Rahmaanir Raheem',
     })
+    expect(getCachedVersesBySurah(1)).toBe(verses)
+  })
+
+  it('prefetches valid surahs into memory and ignores out-of-range ids', async () => {
+    const prefetched = await prefetchSurah(114)
+    expect(prefetched).toHaveLength(6)
+    expect(getCachedVersesBySurah(114)).toBe(prefetched)
+
+    expect(await prefetchSurah(0)).toBeUndefined()
+    expect(await prefetchSurah(115)).toBeUndefined()
   })
 })

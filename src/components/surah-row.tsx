@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import { Play, Pause } from 'lucide-react'
 import { useAudioStore } from '#/stores/audio'
+import { prefetchSurah } from '#/data/quran/quran-data'
 import type { QuranSurah } from '#/data/quran/types'
 
 export function SurahRow({ surah }: { surah: QuranSurah }) {
@@ -8,10 +9,17 @@ export function SurahRow({ surah }: { surah: QuranSurah }) {
   const isCurrent = surah.id === currentSurahId
   const isPlayingSurah = isCurrent && isPlaying
 
+  const handlePrefetch = () => {
+    void prefetchSurah(surah.id)
+  }
+
   return (
     <Link
       to="/surah/$surahId"
       params={{ surahId: String(surah.id) }}
+      onPointerEnter={handlePrefetch}
+      onTouchStart={handlePrefetch}
+      onFocus={handlePrefetch}
       className={`grid grid-cols-[auto_1fr_auto] items-center gap-3 p-3 rounded-xl transition-all ${
         isCurrent
           ? 'bg-(--app-accent-soft)/30 ring-1 ring-(--app-accent)/30'
