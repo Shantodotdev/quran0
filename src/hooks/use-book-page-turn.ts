@@ -30,6 +30,16 @@ type GestureMode = 'idle' | 'scroll' | 'turn' | 'boundary'
 export type PageEdgeZone = 'left' | 'right' | null
 
 /**
+ * Returns true on mobile viewports (< 768px) where the 3D curved soft-paper
+ * page peel is enabled. Desktop (>= 768px) uses a smooth unclipped slide.
+ */
+export function isMobileBookViewport(width?: number): boolean {
+  const viewportWidth =
+    width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024)
+  return viewportWidth < 768
+}
+
+/**
  * Returns whether a horizontal pointer start position lies inside the left or
  * right edge-grab zone of the reading column (ignoring drags from the center).
  */
@@ -126,11 +136,13 @@ export function useBookPageTurn({
   const containerRef = useRef<HTMLDivElement>(null)
   const [session, setSession] = useState<BookTurnSession | null>(null)
   const [initialProgress, setInitialProgress] = useState(0)
+  const [desktopSlideClass, setDesktopSlideClass] = useState('')
 
   const domRefsRef = useRef<BookTurnDomRefs | null>(null)
   const sessionRef = useRef<BookTurnSession | null>(null)
   const progressRef = useRef(0)
   const rafIdRef = useRef<number | null>(null)
+  const desktopSlideTimerRef = useRef<number | null>(null)
   const turnCounterRef = useRef(0)
 
   // Always-fresh refs so native event listeners never see stale closures
@@ -164,10 +176,33 @@ export function useBookPageTurn({
     setSession(null)
   }, [cancelAnimation])
 
+  const triggerDesktopSlide = useCallback((direction: BookTurnDirection) => {
+    if (prefersReducedMotion()) return
+    if (desktopSlideTimerRef.current !== null) {
+      window.clearTimeout(desktopSlideTimerRef.current)
+      desktopSlideTimerRef.current = null
+    }
+    const cls =
+      direction === 'next'
+        ? 'animate-desktop-slide-next'
+        : 'animate-desktop-slide-prev'
+    setDesktopSlideClass('')
+    window.requestAnimationFrame(() => {
+      setDesktopSlideClass(cls)
+    })
+    desktopSlideTimerRef.current = window.setTimeout(() => {
+      setDesktopSlideClass('')
+      desktopSlideTimerRef.current = null
+    }, 280)
+  }, [])
+
   // Clean up any running animation strictly on unmount (not on surah change).
   useEffect(() => {
     return () => {
       cancelAnimation()
+      if (desktopSlideTimerRef.current !== null) {
+        window.clearTimeout(desktopSlideTimerRef.current)
+      }
     }
   }, [cancelAnimation])
 
@@ -275,11 +310,21 @@ export function useBookPageTurn({
         return
       }
 
-      const targetSurah = getSurahById(targetSurahId)
-      if (!targetSurah) return
-
       const direction: BookTurnDirection =
         targetSurahId > currentSurah.id ? 'next' : 'prev'
+
+      // Desktop uses a clean, unclipped horizontal slide instead of the 3D peel
+      if (!isMobileBookViewport()) {
+        finishSession()
+        initiatedTargetRef.current = targetSurahId
+        onNavigateRef.current(targetSurahId)
+        window.scrollTo({ top: 0, behavior: 'instant' })
+        triggerDesktopSlide(direction)
+        return
+      }
+
+      const targetSurah = getSurahById(targetSurahId)
+      if (!targetSurah) return
 
       const launchTurn = (resolvedTargetVerses: Array<QuranVerse>) => {
         cancelAnimation()
@@ -317,7 +362,13 @@ export function useBookPageTurn({
         launchTurn(loaded ?? [])
       })
     },
-    [animateProgress, cancelAnimation, createSession, finishSession],
+    [
+      animateProgress,
+      cancelAnimation,
+      createSession,
+      finishSession,
+      triggerDesktopSlide,
+    ],
   )
 
   // Handle external surah-to-surah navigations (browser Back/Forward or AudioPlayer).
@@ -341,6 +392,12 @@ export function useBookPageTurn({
 
     const direction: BookTurnDirection =
       surah.id > prev.surah.id ? 'next' : 'prev'
+
+    if (!isMobileBookViewport()) {
+      triggerDesktopSlide(direction)
+      return
+    }
+
     const geometry = measureBookStageGeometry(containerRef.current)
     const nextSession = createSession(
       direction,
@@ -358,7 +415,14 @@ export function useBookPageTurn({
 
     const durationMs = geometry.isWide ? 500 : 420
     animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
-  }, [surah, verses, animateProgress, createSession, finishSession])
+  }, [
+    surah,
+    verses,
+    animateProgress,
+    createSession,
+    finishSession,
+    triggerDesktopSlide,
+  ])
 
   // Keyboard ArrowLeft / ArrowRight book flipping on desktop.
   useEffect(() => {
@@ -497,6 +561,7 @@ export function useBookPageTurn({
       pointerType: 'touch' | 'mouse',
     ): boolean => {
       if (prefersReducedMotion()) return false
+      if (!isMobileBookViewport()) return false
 
       // Only initiate a page-peel drag when grabbing from the left or right edge
       const mainEl = container.closest('main') ?? container
@@ -738,5 +803,6 @@ export function useBookPageTurn({
     handleRefsReady,
     turnToSurah,
     isTurning: session !== null,
+    desktopSlideClass,
   }
 }

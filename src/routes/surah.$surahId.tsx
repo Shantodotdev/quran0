@@ -196,6 +196,7 @@ function SurahPage() {
     handleRefsReady,
     turnToSurah,
     isTurning,
+    desktopSlideClass,
   } = useBookPageTurn({
     surah,
     verses,
@@ -263,7 +264,9 @@ function SurahPage() {
 
       <div
         ref={containerRef}
-        className={`flex w-full flex-col gap-6 ${isTurning ? 'opacity-0' : ''}`}
+        className={`flex w-full flex-col gap-6 will-change-transform ${
+          isTurning ? 'opacity-0' : desktopSlideClass
+        }`}
       >
         {/* Surah header: prev/next links, metadata, names */}
         <header

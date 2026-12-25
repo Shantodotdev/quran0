@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import { applyBookTurnFrame } from './book-page-turn'
 import type { BookStageGeometry, BookTurnDomRefs } from './book-page-turn'
-import { detectPageEdgeZone } from '#/hooks/use-book-page-turn'
+import {
+  detectPageEdgeZone,
+  isMobileBookViewport,
+} from '#/hooks/use-book-page-turn'
 
 const desktopGeometry: BookStageGeometry = {
   stageTop: 80,
@@ -115,5 +118,14 @@ describe('detectPageEdgeZone', () => {
     expect(detectPageEdgeZone(24, 0, 390)).toBe('left')
     expect(detectPageEdgeZone(195, 0, 390)).toBeNull()
     expect(detectPageEdgeZone(365, 0, 390)).toBe('right')
+  })
+})
+
+describe('isMobileBookViewport', () => {
+  it('enables 3D curved peel only on mobile viewports (< 768px)', () => {
+    expect(isMobileBookViewport(390)).toBe(true)
+    expect(isMobileBookViewport(767)).toBe(true)
+    expect(isMobileBookViewport(768)).toBe(false)
+    expect(isMobileBookViewport(1440)).toBe(false)
   })
 })
