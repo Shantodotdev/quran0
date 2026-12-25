@@ -24,7 +24,9 @@ const prerenderPages = [
 const config = defineConfig({
   resolve: { tsconfigPaths: true },
   define: {
-    'import.meta.env.APP_VERSION': JSON.stringify(process.env.npm_package_version || '0.1.0'),
+    'import.meta.env.APP_VERSION': JSON.stringify(
+      process.env.npm_package_version || '0.1.0',
+    ),
   },
   plugins: [
     devtools(),
@@ -60,7 +62,7 @@ function pwaServiceWorker(): Plugin {
       async handler(builder) {
         // Prerender writes HTML into the client environment's outDir, which
         // Nitro points at the deployed static folder (.vercel/output/static).
-        const clientOutDir = builder.environments.client?.config.build.outDir
+        const clientOutDir = builder.environments.client.config.build.outDir
         if (!clientOutDir) {
           throw new Error('[pwa] Vite client environment not found')
         }
