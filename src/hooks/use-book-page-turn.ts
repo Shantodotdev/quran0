@@ -120,12 +120,17 @@ function sampleCubicBezier(
 
 /** Smooth natural ease-in-out so button-click turns lift gently and glide cleanly */
 function easePaperTurn(t: number): number {
-  return sampleCubicBezier(t, 0.34, 0.06, 0.2, 1.0)
+  return sampleCubicBezier(t, 0.32, 0.04, 0.22, 1.0)
 }
 
-/** Smooth momentum deceleration when releasing an interactive drag */
-function easeOutCubic(t: number): number {
-  return 1 - Math.pow(1 - t, 3)
+/** Smooth, relaxed paper-settling ease when releasing a drag in the middle */
+function easeRelaxedRelease(t: number): number {
+  return sampleCubicBezier(t, 0.26, 0.1, 0.2, 1.0)
+}
+
+/** Gentler deceleration curve used only when the user flicks fast */
+function easeFlickRelease(t: number): number {
+  return sampleCubicBezier(t, 0.18, 0.52, 0.22, 1.0)
 }
 
 function easeDesktopSlide(t: number): number {
@@ -164,6 +169,7 @@ export function useBookPageTurn({
   const cornerPosRef = useRef<Point2D>({ x: 0, y: 0 })
   const rafIdRef = useRef<number | null>(null)
   const pendingAnimRef = useRef<PendingAnimation | null>(null)
+  const isLaunchingRef = useRef(false)
   const turnCounterRef = useRef(0)
 
   // Always-fresh refs so native event listeners never see stale closures
@@ -190,6 +196,7 @@ export function useBookPageTurn({
 
   const finishSession = useCallback(() => {
     cancelAnimation()
+    isLaunchingRef.current = false
     sessionRef.current = null
     domRefsRef.current = null
     setSession(null)
@@ -278,6 +285,7 @@ export function useBookPageTurn({
       to: Point2D,
       durationMs: number,
       arcSagY: number,
+      easing: (t: number) => number,
       onDone: () => void,
     ) => {
       runRafLoop(
@@ -287,7 +295,7 @@ export function useBookPageTurn({
           const refs = domRefsRef.current
           if (!active || !refs) return
 
-          const e = easeOutCubic(t)
+          const e = easing(t)
           const pt: Point2D = {
             x: from.x + (to.x - from.x) * e,
             y: from.y + (to.y - from.y) * e + Math.sin(e * Math.PI) * arcSagY,
@@ -348,6 +356,12 @@ export function useBookPageTurn({
    */
   const turnToSurah = useCallback(
     (targetSurahId: number) => {
+      // Wait for an active page turn to finish so rapid clicks never chop off
+      // or speed up the physical page animation.
+      if (sessionRef.current !== null || isLaunchingRef.current) {
+        return
+      }
+
       const currentSurah = surahRef.current
       if (
         targetSurahId === currentSurah.id ||
@@ -373,6 +387,7 @@ export function useBookPageTurn({
       if (!targetSurah) return
 
       const launchTurn = (resolvedTargetVerses: Array<QuranVerse>) => {
+        isLaunchingRef.current = false
         cancelAnimation()
         const geometry = measureBookStageGeometry(containerRef.current)
         const nextSession = createSession(
@@ -395,7 +410,7 @@ export function useBookPageTurn({
         pendingAnimRef.current = {
           kind: mode === 'peel' ? 'programmatic-peel' : 'desktop-slide',
           sessionId: nextSession.id,
-          durationMs: mode === 'peel' ? 620 : 380,
+          durationMs: mode === 'peel' ? 680 : 400,
         }
         setSession(nextSession)
 
@@ -410,9 +425,14 @@ export function useBookPageTurn({
         return
       }
 
-      void prefetchSurah(targetSurahId).then((loaded) => {
-        launchTurn(loaded ?? [])
-      })
+      isLaunchingRef.current = true
+      void prefetchSurah(targetSurahId)
+        .then((loaded) => {
+          launchTurn(loaded ?? [])
+        })
+        .catch(() => {
+          isLaunchingRef.current = false
+        })
     },
     [cancelAnimation, createSession],
   )
@@ -657,6 +677,7 @@ export function useBookPageTurn({
     ): boolean => {
       if (prefersReducedMotion()) return false
       if (!isMobileBookViewport()) return false
+      if (sessionRef.current !== null || isLaunchingRef.current) return false
 
       const mainEl = container.closest('main') ?? container
       const rect = mainEl.getBoundingClientRect()
@@ -800,10 +821,11 @@ export function useBookPageTurn({
         ? Math.max(0, Math.min(1, (W - currentPt.x) / (2 * W)))
         : Math.max(0, Math.min(1, currentPt.x / (2 * W)))
 
+      const absVelocity = Math.abs(gesture.velocityX)
       const isFlick =
-        progress > 0.04 &&
-        ((gesture.direction === 'next' && gesture.velocityX < -0.35) ||
-          (gesture.direction === 'prev' && gesture.velocityX > 0.35))
+        progress > 0.05 &&
+        ((gesture.direction === 'next' && gesture.velocityX < -0.45) ||
+          (gesture.direction === 'prev' && gesture.velocityX > 0.45))
       const shouldCommit = progress > 0.25 || isFlick
 
       if (shouldCommit && gesture.targetId >= 1 && gesture.targetId <= 114) {
@@ -814,16 +836,35 @@ export function useBookPageTurn({
 
         const dest = getCornerCompletionPoint(active.corner, W, H)
         const remaining = 1 - progress
-        const durationMs = Math.max(220, Math.round(remaining * 460))
+        // Keep the paper settle smooth and relaxed when released gently mid-page;
+        // only move slightly quicker when the user intentionally flicks fast.
+        const isFastFlick = isFlick && absVelocity > 0.85
+        const durationMs = isFastFlick
+          ? Math.max(380, Math.round(remaining * 580))
+          : Math.max(520, Math.round(remaining * 820))
         const sag =
           (active.corner === 'top-right' || active.corner === 'top-left'
             ? 1
-            : -1) * Math.min(32, remaining * 40)
-        animateCornerFromTo(currentPt, dest, durationMs, sag, finishSession)
+            : -1) * Math.min(36, remaining * 48)
+        animateCornerFromTo(
+          currentPt,
+          dest,
+          durationMs,
+          sag,
+          isFastFlick ? easeFlickRelease : easeRelaxedRelease,
+          finishSession,
+        )
       } else {
         const origin = getCornerOrigin(active.corner, W, H)
-        const durationMs = Math.max(180, Math.round(progress * 320))
-        animateCornerFromTo(currentPt, origin, durationMs, 0, finishSession)
+        const durationMs = Math.max(380, Math.round(progress * 640))
+        animateCornerFromTo(
+          currentPt,
+          origin,
+          durationMs,
+          0,
+          easeRelaxedRelease,
+          finishSession,
+        )
       }
     }
 
