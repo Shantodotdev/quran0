@@ -82,16 +82,23 @@ describe('applyBookTurnFrame (soft curved page peel)', () => {
     expect(refs.flapDropShadowPathEl?.getAttribute('d')).toContain('M ')
   })
 
-  it('unrolls smoothly in reverse on previous-page turns on mobile', () => {
+  it('peels symmetrically from the top-left corner on previous-page turns', () => {
     const refs = createMockRefs()
 
-    applyBookTurnFrame(refs, 0.5, 'prev', mobileGeometry)
-    expect(refs.frontClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
-    expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
-
-    // At p=1 for prev, the incoming page lays completely flat
-    applyBookTurnFrame(refs, 1, 'prev', mobileGeometry)
+    // At p=0, page is completely flat
+    applyBookTurnFrame(refs, 0, 'prev', mobileGeometry)
     expect(refs.frontClipEl?.style.clipPath).toBe('none')
+    expect(refs.flapClipEl?.style.opacity).toBe('0')
+
+    // At p=0.25, top-left corner has lifted and curled down-right with mirrored back flap
+    applyBookTurnFrame(refs, 0.25, 'prev', mobileGeometry)
+    expect(refs.frontClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
+    expect(refs.flapClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
+    expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
+    expect(refs.flapMirrorEl?.style.transform).toContain('matrix(')
+
+    // At p=1, current page has completely peeled away to reveal the previous surah
+    applyBookTurnFrame(refs, 1, 'prev', mobileGeometry)
     expect(refs.flapClipEl?.style.opacity).toBe('0')
   })
 })

@@ -36,9 +36,9 @@ export interface BookTurnSession {
   geometry: BookStageGeometry
   /** Vertical drag origin ratio (0 = top, 1 = bottom). Defaults near top (0.14). */
   grabYRatio: number
-  /** Page resting underneath (Surah N+1 for next, Surah N for prev) */
+  /** Target surah resting underneath, revealed as the current page peels away */
   underSheet: BookSheetSlice
-  /** Page being peeled/unrolled (Surah N for next, Surah N-1 for prev) */
+  /** Current surah peeling away from top-right ('next') or top-left ('prev') */
   topSheet: BookSheetSlice
 }
 
@@ -377,7 +377,8 @@ function setLinearGradientCoords(
  * and SVG refs at 60/120fps without triggering React re-renders.
  *
  * Progress `p` runs from 0 (resting flat on current page) to 1 (turn complete).
- * Peels smoothly from the top-right corner like opening a flexible book page.
+ * - 'next': peels smoothly from the top-right corner toward the bottom-left.
+ * - 'prev': peels smoothly from the top-left corner toward the bottom-right.
  */
 export function applyBookTurnFrame(
   refs: BookTurnDomRefs,
@@ -386,11 +387,7 @@ export function applyBookTurnFrame(
   geometry: BookStageGeometry,
   grabYRatio = 0.14,
 ) {
-  const p = Math.max(0, Math.min(1, progress))
-  // Effective peel amount `u`: 0 = top sheet flat, 1 = top sheet completely peeled away.
-  // For 'next', topSheet (current surah) peels 0 -> 1.
-  // For 'prev', topSheet (previous surah) unrolls 1 -> 0 back onto the book.
-  const u = direction === 'next' ? p : 1 - p
+  const u = Math.max(0, Math.min(1, progress))
 
   const W = geometry.colWidth
   const H = geometry.stageHeight
@@ -425,15 +422,17 @@ export function applyBookTurnFrame(
     return
   }
 
-  // Diagonal peel angle tilted from the top-right corner so the top always opens
+  // Diagonal peel angle tilted from the top corner so the top always opens
   // first with a graceful, natural arc; adapts gently to where the user grabbed.
   const clampedGrab = Math.max(0, Math.min(1, grabYRatio))
   const startTiltDeg = 33 - clampedGrab * 15 // ~31deg from top, ~18deg from bottom
   const tiltDeg = startTiltDeg * (1 - 0.48 * u)
   const phi = (tiltDeg * Math.PI) / 180
 
-  // Unit normal pointing toward the peeled top-right corner
-  const nx = Math.cos(phi)
+  // Unit normal pointing toward the peeling top corner:
+  // 'next' -> up-right (+cos, -sin); 'prev' -> up-left (-cos, -sin).
+  const dirSign = direction === 'next' ? 1 : -1
+  const nx = dirSign * Math.cos(phi)
   const ny = -Math.sin(phi)
 
   const pageRect: Array<Point> = [
@@ -443,9 +442,11 @@ export function applyBookTurnFrame(
     { x: 0, y: H },
   ]
 
-  // Project extremes onto normal so u=0 touches top-right (W,0) and u=1 clears bottom-left (0,H)
-  const sMax = W * nx
-  const sMin = H * ny
+  // Project rectangle extremes onto normal so u=0 touches the peeling top corner
+  // and u=1 cleanly clears the opposite bottom corner.
+  const projections = pageRect.map((pt) => pt.x * nx + pt.y * ny)
+  const sMax = Math.max(...projections)
+  const sMin = Math.min(...projections)
   const c = sMax - u * (sMax - sMin)
 
   // Gentle organic curve arch along the fold line (peaks mid-turn, zero at endpoints)

@@ -224,8 +224,8 @@ export function useBookPageTurn({
         direction,
         geometry,
         grabYRatio,
-        underSheet: direction === 'next' ? targetSlice : currentSlice,
-        topSheet: direction === 'next' ? currentSlice : targetSlice,
+        underSheet: targetSlice,
+        topSheet: currentSlice,
       }
     },
     [],
@@ -458,10 +458,7 @@ export function useBookPageTurn({
           )
           const patched: BookTurnSession = {
             ...nextSession,
-            underSheet:
-              direction === 'next' ? updatedSlice : nextSession.underSheet,
-            topSheet:
-              direction === 'prev' ? updatedSlice : nextSession.topSheet,
+            underSheet: updatedSlice,
           }
           sessionRef.current = patched
           setInitialProgress(progressRef.current)
