@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { applyBookTurnFrame } from './book-page-turn'
 import type { BookStageGeometry, BookTurnDomRefs } from './book-page-turn'
+import { detectPageEdgeZone } from '#/hooks/use-book-page-turn'
 
 const desktopGeometry: BookStageGeometry = {
   stageTop: 80,
@@ -100,5 +101,19 @@ describe('applyBookTurnFrame (soft curved page peel)', () => {
     // At p=1, current page has completely peeled away to reveal the previous surah
     applyBookTurnFrame(refs, 1, 'prev', mobileGeometry)
     expect(refs.flapClipEl?.style.opacity).toBe('0')
+  })
+})
+
+describe('detectPageEdgeZone', () => {
+  it('activates only on the left and right edges and ignores the center', () => {
+    // Desktop column: left=384, width=672 (right=1056), edgeWidth=96
+    expect(detectPageEdgeZone(400, 384, 672)).toBe('left')
+    expect(detectPageEdgeZone(720, 384, 672)).toBeNull()
+    expect(detectPageEdgeZone(1040, 384, 672)).toBe('right')
+
+    // Mobile column: left=0, width=390, edgeWidth≈70
+    expect(detectPageEdgeZone(24, 0, 390)).toBe('left')
+    expect(detectPageEdgeZone(195, 0, 390)).toBeNull()
+    expect(detectPageEdgeZone(365, 0, 390)).toBe('right')
   })
 })

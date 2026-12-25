@@ -27,6 +27,29 @@ interface UseBookPageTurnOptions {
 }
 
 type GestureMode = 'idle' | 'scroll' | 'turn' | 'boundary'
+export type PageEdgeZone = 'left' | 'right' | null
+
+/**
+ * Returns whether a horizontal pointer start position lies inside the left or
+ * right edge-grab zone of the reading column (ignoring drags from the center).
+ */
+export function detectPageEdgeZone(
+  clientX: number,
+  colLeft: number,
+  colWidth: number,
+): PageEdgeZone {
+  if (colWidth <= 0) return null
+  const edgeWidth = Math.max(56, Math.min(96, colWidth * 0.18))
+  const localX = clientX - colLeft
+
+  if (localX >= -24 && localX <= edgeWidth) {
+    return 'left'
+  }
+  if (localX >= colWidth - edgeWidth && localX <= colWidth + 24) {
+    return 'right'
+  }
+  return null
+}
 
 const INTERACTIVE_SELECTOR =
   'a, button, input, textarea, select, [role="button"], [data-no-swipe]'
@@ -374,6 +397,7 @@ export function useBookPageTurn({
     const gesture = {
       active: false,
       pointerType: 'touch' as 'touch' | 'mouse',
+      edgeZone: null as PageEdgeZone,
       mode: 'idle' as GestureMode,
       startX: 0,
       startY: 0,
@@ -471,16 +495,27 @@ export function useBookPageTurn({
       clientX: number,
       clientY: number,
       pointerType: 'touch' | 'mouse',
-    ) => {
-      if (prefersReducedMotion()) return
+    ): boolean => {
+      if (prefersReducedMotion()) return false
+
+      // Only initiate a page-peel drag when grabbing from the left or right edge
+      const mainEl = container.closest('main') ?? container
+      const rect = mainEl.getBoundingClientRect()
+      const edgeZone = detectPageEdgeZone(clientX, rect.left, rect.width)
+      if (!edgeZone) {
+        return false
+      }
+
       gesture.active = true
       gesture.pointerType = pointerType
+      gesture.edgeZone = edgeZone
       gesture.mode = 'idle'
       gesture.startX = clientX
       gesture.startY = clientY
       gesture.lastX = clientX
       gesture.lastTime = performance.now()
       gesture.velocityX = 0
+      return true
     }
 
     const movePointer = (
@@ -503,13 +538,18 @@ export function useBookPageTurn({
         const absY = Math.abs(dy)
         const lockThreshold = gesture.pointerType === 'mouse' ? 14 : 10
 
-        if (absX > lockThreshold && absX > absY * 1.15) {
+        // Require inward drag matching the grabbed edge (right edge -> drag left; left edge -> drag right)
+        const validInwardDrag =
+          (gesture.edgeZone === 'right' && dx < -lockThreshold) ||
+          (gesture.edgeZone === 'left' && dx > lockThreshold)
+
+        if (validInwardDrag && absX > absY * 1.15) {
           gesture.mode = 'turn'
           if (gesture.pointerType === 'mouse') {
             document.body.style.cursor = 'grabbing'
             document.body.style.userSelect = 'none'
           }
-          startInteractiveTurn(dx < 0 ? 'next' : 'prev')
+          startInteractiveTurn(gesture.edgeZone === 'right' ? 'next' : 'prev')
         } else if (absY > 10 && absY >= absX) {
           gesture.mode = 'scroll'
           return
@@ -653,7 +693,7 @@ export function useBookPageTurn({
     const onMouseDown = (e: MouseEvent) => {
       if (e.button !== 0) return
       if (isInteractiveTarget(e.target)) return
-      beginPointer(e.clientX, e.clientY, 'mouse')
+      if (!beginPointer(e.clientX, e.clientY, 'mouse')) return
       window.addEventListener('mousemove', onMouseMove)
       window.addEventListener('mouseup', onMouseUp)
     }
