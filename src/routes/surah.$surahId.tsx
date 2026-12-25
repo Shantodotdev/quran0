@@ -261,7 +261,10 @@ function SurahPage() {
     <div className="relative w-full">
       <ReadingProgressBar surahId={surah.id} />
 
-      <div ref={containerRef} className="flex w-full flex-col gap-6">
+      <div
+        ref={containerRef}
+        className={`flex w-full flex-col gap-6 ${isTurning ? 'opacity-0' : ''}`}
+      >
         {/* Surah header: prev/next links, metadata, names */}
         <header
           data-book-header="true"

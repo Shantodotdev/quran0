@@ -17,6 +17,7 @@ import {
   getSurahById,
   prefetchSurah,
 } from '#/data/quran/quran-data'
+import { useBookmarksStore } from '#/stores/bookmarks'
 import type { QuranSurah, QuranVerse } from '#/data/quran/types'
 
 interface UseBookPageTurnOptions {
@@ -36,7 +37,12 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 }
 
 function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) return false
+  if (
+    typeof window === 'undefined' ||
+    typeof window.matchMedia !== 'function'
+  ) {
+    return false
+  }
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
@@ -194,16 +200,19 @@ export function useBookPageTurn({
       targetVerses: Array<QuranVerse>,
       geometry: BookStageGeometry,
     ): BookTurnSession => {
+      const bookmarks = useBookmarksStore.getState()
       const currentSlice = captureVisibleSheetSlice(
         containerRef.current,
         fromSurah,
         fromVerses,
         geometry,
+        bookmarks.isBookmarked(fromSurah.id),
       )
       const targetSlice = createTopSheetSlice(
         targetSurah,
         targetVerses,
         geometry,
+        bookmarks.isBookmarked(targetSurah.id),
       )
 
       turnCounterRef.current += 1
@@ -433,6 +442,7 @@ export function useBookPageTurn({
             targetSurah,
             loaded,
             geometry,
+            useBookmarksStore.getState().isBookmarked(targetSurah.id),
           )
           const patched: BookTurnSession = {
             ...nextSession,

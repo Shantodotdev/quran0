@@ -20,6 +20,7 @@ export interface BookStageGeometry {
 export interface BookSheetSlice {
   surah: QuranSurah
   verses: Array<QuranVerse>
+  isBookmarked: boolean
   showHeader: boolean
   startVerseIndex: number
   verseCount: number
@@ -100,6 +101,7 @@ export function captureVisibleSheetSlice(
   surah: QuranSurah,
   verses: Array<QuranVerse>,
   geometry: BookStageGeometry,
+  isBookmarked = false,
 ): BookSheetSlice {
   const scrollY = window.scrollY
 
@@ -107,6 +109,7 @@ export function captureVisibleSheetSlice(
     return {
       surah,
       verses,
+      isBookmarked,
       showHeader: true,
       startVerseIndex: 0,
       verseCount: 10,
@@ -123,6 +126,7 @@ export function captureVisibleSheetSlice(
       return {
         surah,
         verses,
+        isBookmarked,
         showHeader: true,
         startVerseIndex: 0,
         verseCount: 12,
@@ -140,6 +144,7 @@ export function captureVisibleSheetSlice(
         return {
           surah,
           verses,
+          isBookmarked,
           showHeader: false,
           startVerseIndex: idx,
           verseCount: 10,
@@ -152,6 +157,7 @@ export function captureVisibleSheetSlice(
   return {
     surah,
     verses,
+    isBookmarked,
     showHeader: true,
     startVerseIndex: 0,
     verseCount: 10,
@@ -166,10 +172,12 @@ export function createTopSheetSlice(
   surah: QuranSurah,
   verses: Array<QuranVerse>,
   geometry: BookStageGeometry,
+  isBookmarked = false,
 ): BookSheetSlice {
   return {
     surah,
     verses,
+    isBookmarked,
     showHeader: true,
     startVerseIndex: 0,
     verseCount: 10,
@@ -219,9 +227,19 @@ export function applyBookTurnFrame(
 
   const liftZ = liftArc * (isWide ? 24 : 14)
 
+  // Keep leafEl opacity untouched (always 1) because opacity < 1 forces
+  // transform-style: flat per CSS Transforms 2 spec, flattening the 3D back face.
   if (refs.leafEl) {
     refs.leafEl.style.transform = `translate3d(0, 0, ${liftZ.toFixed(2)}px) rotateY(${angle.toFixed(2)}deg)`
-    refs.leafEl.style.opacity = leafOpacity.toFixed(3)
+  }
+
+  // Apply face fade directly on the terminal front/back faces instead.
+  const faceOpacityStr = leafOpacity.toFixed(3)
+  if (refs.frontFaceEl) {
+    refs.frontFaceEl.style.opacity = faceOpacityStr
+  }
+  if (refs.backFaceEl) {
+    refs.backFaceEl.style.opacity = faceOpacityStr
   }
 
   // Subtle depth settle on the page resting underneath.
@@ -517,7 +535,17 @@ function BookSheetContent({ slice }: { slice: BookSheetSlice }) {
                   <Play className="size-5 fill-current translate-x-[0.5px]" />
                 </span>
                 <span className="flex size-9 items-center justify-center rounded-lg text-(--app-text-tertiary)">
-                  <Bookmark className="size-5" />
+                  <Bookmark
+                    className="size-5"
+                    style={{
+                      fill: slice.isBookmarked
+                        ? 'var(--app-accent)'
+                        : 'transparent',
+                      color: slice.isBookmarked
+                        ? 'var(--app-accent)'
+                        : 'var(--app-text-tertiary)',
+                    }}
+                  />
                 </span>
               </div>
             </div>
