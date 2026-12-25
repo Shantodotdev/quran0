@@ -1,11 +1,9 @@
-import { useEffect, Suspense, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Link,
   createFileRoute,
   notFound,
-  defer,
-  Await,
   useNavigate,
 } from '@tanstack/react-router'
 import {
@@ -17,21 +15,27 @@ import {
   ArrowUp,
 } from 'lucide-react'
 
-import { getSurahById, getVersesBySurah } from '#/data/quran/quran-data'
+import {
+  getSurahById,
+  getVersesBySurah,
+  prefetchAdjacentSurahs,
+  prefetchSurah,
+} from '#/data/quran/quran-data'
 import { useSettingsStore } from '#/stores/settings'
 import { useBookmarksStore } from '#/stores/bookmarks'
 import { useAudioStore } from '#/stores/audio'
-import { useHorizontalSwipe } from '#/hooks/use-horizontal-swipe'
+import { useBookPageTurn } from '#/hooks/use-book-page-turn'
+import { BookPageTurnOverlay } from '#/components/book-page-turn'
 import { ReadingProgressBar } from '#/components/reading-progress-bar'
-import { VerseList, VerseListLoader } from '#/components/verse-list'
+import { VerseList } from '#/components/verse-list'
 
 /**
  * Route: /surah/$surahId
  *
  * Loads a single surah's metadata and verses. The surah list is resolved
  * eagerly from an in-memory JSON import; verse data is lazy-loaded per surah
- * via Vite's import.meta.glob so each surah chunk can be individually cached
- * and precached by the PWA service worker.
+ * via Vite's import.meta.glob, cached in memory, and proactively prefetched
+ * for neighboring surahs so page turns render instantaneously with zero loader.
  *
  * The head block sets meta tags for the surah page and injects an inline
  * script that reads persisted settings from localStorage before the first
@@ -54,6 +58,8 @@ export const Route = createFileRoute('/surah/$surahId')({
       verse: search.verse ? Number(search.verse) : undefined,
     }
   },
+  staleTime: Infinity,
+  preloadStaleTime: Infinity,
   loader: async ({ params }) => {
     const surahId = parseSurahId(params.surahId)
     const surah = getSurahById(surahId)
@@ -62,20 +68,11 @@ export const Route = createFileRoute('/surah/$surahId')({
       throw notFound()
     }
 
-    // Force a minimum loading delay of 250ms on the client to ensure the spinner
-    // spins for a deliberate duration, avoiding an irritating 10-30ms flicker on fast loads.
-    // Skip this during SSR/prerendering to avoid slowing down build times.
-    const isServer = typeof window === 'undefined'
-    const versesPromise = isServer
-      ? getVersesBySurah(surahId)
-      : Promise.all([
-          getVersesBySurah(surahId),
-          new Promise((resolve) => setTimeout(resolve, 250)),
-        ]).then(([verses]) => verses)
+    const verses = await getVersesBySurah(surahId)
 
     return {
       surah,
-      versesPromise: defer(versesPromise),
+      verses,
     }
   },
   head: ({ loaderData }) => {
@@ -128,18 +125,11 @@ function parseSurahId(value: string) {
  * Main surah reader page.
  *
  * Renders the surah header (name, metadata, Arabic title) followed by a
- * list of verses. Each verse shows:
- *  - Arabic text (Indo-Pak script) with a user-configurable font size
- *  - English transliteration, togglable via settings
- *  - Bengali meaning, togglable via settings
- *
- * Font sizes and display toggles are synced to CSS custom properties so
- * the inline script in <head> sets the correct values before first paint,
- * and this component's useEffect keeps them updated when the user changes
- * settings in the sidebar.
+ * list of verses. Supports tactile 3D physical book page turns via touch
+ * swipe, desktop mouse drag, Prev/Next buttons, and keyboard arrows.
  */
 function SurahPage() {
-  const { surah, versesPromise } = Route.useLoaderData()
+  const { surah, verses } = Route.useLoaderData()
   const { verse } = Route.useSearch()
   const arabicFontSize = useSettingsStore((s) => s.arabicFontSize)
   const englishFontSize = useSettingsStore((s) => s.englishFontSize)
@@ -172,6 +162,11 @@ function SurahPage() {
     setMounted(true)
   }, [])
 
+  // Proactively warm adjacent surahs in memory so page turns are instantaneous.
+  useEffect(() => {
+    return prefetchAdjacentSurahs(surah.id)
+  }, [surah.id])
+
   useEffect(() => {
     const handleScroll = () => {
       setShowScrollTop(window.scrollY > 400)
@@ -184,68 +179,40 @@ function SurahPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  // Differentiate between a direct page refresh (which should render instantly without transitions)
-  // and client-side page transitions (which should play the right-to-left navigation animation).
-  const isTransitioning =
-    typeof window !== 'undefined' &&
-    (window as any).__quran0_first_load === false
-
-  // Track animation and navigation state.
-  // On direct load/refresh, initialize with static classes and instant rendering to support SSR/SEO.
-  // On client transitions, initialize with the right-to-left animation and hide verses during slide.
-  const [currentSurahId, setCurrentSurahId] = useState(surah.id)
-  const [entryClass, setEntryClass] = useState(
-    isTransitioning ? 'animate-slide-in-from-right' : '',
+  const handleNavigateSurah = useCallback(
+    (targetSurahId: number) => {
+      void navigate({
+        to: '/surah/$surahId',
+        params: { surahId: String(targetSurahId) },
+      })
+    },
+    [navigate],
   )
-  const [shouldRenderVerses, setShouldRenderVerses] = useState(!isTransitioning)
 
-  // Derive animation direction synchronously during render to avoid flashes
-  if (surah.id !== currentSurahId) {
-    const dir = surah.id > currentSurahId ? 'right' : 'left'
-    setEntryClass(`animate-slide-in-from-${dir}`)
-    setCurrentSurahId(surah.id)
-  }
+  const {
+    containerRef,
+    session,
+    initialProgress,
+    handleRefsReady,
+    turnToSurah,
+    isTurning,
+  } = useBookPageTurn({
+    surah,
+    verses,
+    onNavigate: handleNavigateSurah,
+  })
 
-  // Clear animation class once transition completes
-  useEffect(() => {
-    if (entryClass) {
-      const timer = setTimeout(() => {
-        setEntryClass('')
-      }, 300)
-      return () => clearTimeout(timer)
-    }
-  }, [entryClass])
-
-  // Delay rendering the verses list until the slide animation completes.
-  // Skip this delay entirely on direct reload to avoid showing a loading spinner.
-  useEffect(() => {
-    if (!isTransitioning) {
+  const handleTurnLinkClick = (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    targetSurahId: number,
+  ) => {
+    // Preserve native browser behavior for modified/middle clicks (open in new tab)
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
       return
     }
-    setShouldRenderVerses(false)
-    const timer = setTimeout(() => {
-      setShouldRenderVerses(true)
-    }, 250) // 250ms matches the snappy transition duration
-    return () => clearTimeout(timer)
-  }, [surah.id])
-
-  // Set up swipe gesture handlers
-  const swipeProps = useHorizontalSwipe({
-    onSwipeLeft: () => {
-      const nextId = surah.id + 1
-      setTimeout(() => {
-        navigate({ to: '/surah/$surahId', params: { surahId: String(nextId) } })
-      }, 180)
-    },
-    onSwipeRight: () => {
-      const prevId = surah.id - 1
-      setTimeout(() => {
-        navigate({ to: '/surah/$surahId', params: { surahId: String(prevId) } })
-      }, 180)
-    },
-    resistanceRightBoundary: surah.id === 1,
-    resistanceLeftBoundary: surah.id === 114,
-  })
+    e.preventDefault()
+    turnToSurah(targetSurahId)
+  }
 
   // Sync bookmark fill/color CSS custom properties on state change.
   // The inline <script> in head sets these before first paint via
@@ -287,39 +254,45 @@ function SurahPage() {
     displayBengaliMeaning,
   ])
 
+  const prevSurah = surah.id > 1 ? getSurahById(surah.id - 1) : undefined
+  const nextSurah = surah.id < 114 ? getSurahById(surah.id + 1) : undefined
+
   return (
-    <div className="relative w-full overflow-x-hidden">
+    <div className="relative w-full">
       <ReadingProgressBar surahId={surah.id} />
 
-      <div
-        key={surah.id}
-        className={`w-full will-change-transform ${entryClass}`}
-        {...swipeProps}
-      >
-        {/* Surah header: back link, metadata, names */}
-        <header className="rounded-lg border border-(--app-border) bg-(--app-surface) p-4 shadow-sm">
+      <div ref={containerRef} className="flex w-full flex-col gap-6">
+        {/* Surah header: prev/next links, metadata, names */}
+        <header
+          data-book-header="true"
+          className="rounded-lg border border-(--app-border) bg-(--app-surface) p-4 shadow-sm"
+        >
           {/* Top navigation row */}
           <div className="flex items-center justify-between border-b border-(--app-border) pb-3 mb-4">
-            {surah.id > 1 ? (
+            {prevSurah ? (
               <Link
                 to="/surah/$surahId"
-                params={{ surahId: String(surah.id - 1) }}
+                params={{ surahId: String(prevSurah.id) }}
+                onClick={(e) => handleTurnLinkClick(e, prevSurah.id)}
+                onPointerEnter={() => void prefetchSurah(prevSurah.id)}
                 className="inline-flex items-center gap-1 text-sm text-(--app-text-secondary) hover:text-(--app-accent) transition-colors font-medium"
               >
                 <ChevronLeft className="size-4" />
-                <span>{getSurahById(surah.id - 1)?.nameSimple}</span>
+                <span>{prevSurah.nameSimple}</span>
               </Link>
             ) : (
               <div className="w-10" />
             )}
 
-            {surah.id < 114 ? (
+            {nextSurah ? (
               <Link
                 to="/surah/$surahId"
-                params={{ surahId: String(surah.id + 1) }}
+                params={{ surahId: String(nextSurah.id) }}
+                onClick={(e) => handleTurnLinkClick(e, nextSurah.id)}
+                onPointerEnter={() => void prefetchSurah(nextSurah.id)}
                 className="inline-flex items-center gap-1 text-sm text-(--app-text-secondary) hover:text-(--app-accent) transition-colors font-medium"
               >
-                <span>{getSurahById(surah.id + 1)?.nameSimple}</span>
+                <span>{nextSurah.nameSimple}</span>
                 <ChevronRight className="size-4" />
               </Link>
             ) : (
@@ -401,23 +374,93 @@ function SurahPage() {
           </div>
         </header>
 
-        {/* Verse list with Suspense / Await deferred loading */}
-        {shouldRenderVerses ? (
-          <Suspense fallback={<VerseListLoader />}>
-            <Await promise={versesPromise}>
-              {(verses) => (
-                <VerseList
-                  verses={verses}
-                  surahId={surah.id}
-                  highlightVerse={verse}
-                  activePlayingVerse={activePlayingVerse}
-                />
-              )}
-            </Await>
-          </Suspense>
-        ) : (
-          <VerseListLoader />
+        {/* Instant verse list — zero artificial delay or loading spinner */}
+        <VerseList
+          key={surah.id}
+          verses={verses}
+          surahId={surah.id}
+          highlightVerse={verse}
+          activePlayingVerse={activePlayingVerse}
+        />
+
+        {/* Bottom chapter page-turn bar so readers can flip without scrolling up */}
+        <nav
+          aria-label="Surah navigation"
+          className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-(--app-border) bg-(--app-surface) p-3 shadow-sm"
+        >
+          {prevSurah ? (
+            <Link
+              to="/surah/$surahId"
+              params={{ surahId: String(prevSurah.id) }}
+              onClick={(e) => handleTurnLinkClick(e, prevSurah.id)}
+              onPointerEnter={() => void prefetchSurah(prevSurah.id)}
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-(--app-text-secondary) transition-colors hover:bg-(--app-hover-bg) hover:text-(--app-accent)"
+            >
+              <ChevronLeft className="size-4" />
+              <span>{prevSurah.nameSimple}</span>
+            </Link>
+          ) : (
+            <div />
+          )}
+
+          {nextSurah ? (
+            <Link
+              to="/surah/$surahId"
+              params={{ surahId: String(nextSurah.id) }}
+              onClick={(e) => handleTurnLinkClick(e, nextSurah.id)}
+              onPointerEnter={() => void prefetchSurah(nextSurah.id)}
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-(--app-text-secondary) transition-colors hover:bg-(--app-hover-bg) hover:text-(--app-accent)"
+            >
+              <span>{nextSurah.nameSimple}</span>
+              <ChevronRight className="size-4" />
+            </Link>
+          ) : (
+            <div />
+          )}
+        </nav>
+
+        {/* Full-viewport 3D physical book page-turn overlay */}
+        {session && (
+          <BookPageTurnOverlay
+            session={session}
+            initialProgress={initialProgress}
+            onRefsReady={handleRefsReady}
+          />
         )}
+
+        {/* Desktop side page-turn buttons positioned cleanly outside the book column */}
+        {mounted &&
+          typeof window !== 'undefined' &&
+          createPortal(
+            <>
+              {prevSurah && (
+                <button
+                  type="button"
+                  onClick={() => turnToSurah(prevSurah.id)}
+                  onPointerEnter={() => void prefetchSurah(prevSurah.id)}
+                  title={`Previous: ${prevSurah.nameSimple} (←)`}
+                  aria-label={`Previous surah: ${prevSurah.nameSimple}`}
+                  className="fixed left-4 top-1/2 z-20 hidden -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-(--app-border) bg-(--app-surface)/80 p-3 text-(--app-text-secondary) shadow-md backdrop-blur-sm transition-all duration-200 hover:scale-105 hover:border-(--app-accent)/50 hover:text-(--app-accent) xl:flex"
+                >
+                  <ChevronLeft className="size-5" />
+                </button>
+              )}
+              {nextSurah && (
+                <button
+                  type="button"
+                  onClick={() => turnToSurah(nextSurah.id)}
+                  onPointerEnter={() => void prefetchSurah(nextSurah.id)}
+                  title={`Next: ${nextSurah.nameSimple} (→)`}
+                  aria-label={`Next surah: ${nextSurah.nameSimple}`}
+                  className="fixed right-4 top-1/2 z-20 hidden -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-(--app-border) bg-(--app-surface)/80 p-3 text-(--app-text-secondary) shadow-md backdrop-blur-sm transition-all duration-200 hover:scale-105 hover:border-(--app-accent)/50 hover:text-(--app-accent) xl:flex"
+                >
+                  <ChevronRight className="size-5" />
+                </button>
+              )}
+            </>,
+            document.body,
+          )}
+
         {/* Floating Back to Top Button rendered via Portal to bypass parent transform offsets */}
         {mounted &&
           typeof window !== 'undefined' &&
@@ -430,7 +473,7 @@ function SurahPage() {
                   ? 'bottom-[calc(148px+env(safe-area-inset-bottom))]'
                   : 'bottom-[calc(86px+env(safe-area-inset-bottom))]'
               } ${
-                showScrollTop
+                showScrollTop && !isTurning
                   ? 'opacity-100 translate-y-0 scale-100'
                   : 'opacity-0 translate-y-4 scale-90 pointer-events-none'
               }`}

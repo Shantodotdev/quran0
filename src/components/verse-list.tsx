@@ -79,7 +79,7 @@ export function VerseList({
 
   return (
     <section className="grid gap-3">
-      {visibleVerses.map((verse) => {
+      {visibleVerses.map((verse, index) => {
         const verseNum = Number(verse.verseKey.split(':')[1])
         const isHighlighted = highlightVerse === verseNum
         const isPlayingHighlighted = activePlayingVerse === verse.verseKey
@@ -88,6 +88,7 @@ export function VerseList({
           <VerseCard
             key={verse.verseKey}
             verse={verse}
+            verseIndex={index}
             surahId={surahId}
             isHighlighted={isHighlighted}
             isPlayingHighlighted={isPlayingHighlighted}
@@ -111,11 +112,13 @@ export function VerseList({
  */
 function VerseCard({
   verse,
+  verseIndex,
   surahId,
   isHighlighted,
   isPlayingHighlighted,
 }: {
   verse: QuranVerse
+  verseIndex: number
   surahId: number
   isHighlighted?: boolean
   isPlayingHighlighted?: boolean
@@ -126,6 +129,7 @@ function VerseCard({
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   )
+  const pressOriginRef = useRef<{ x: number; y: number } | null>(null)
   const [showModal, setShowModal] = useState(false)
 
   const handlePlayFromAyah = useCallback(async () => {
@@ -138,18 +142,38 @@ function VerseCard({
     store.seekToVerse(verse.verseKey)
   }, [surahId, verse.verseKey])
 
-  const startLongPress = useCallback(() => {
-    longPressTimer.current = setTimeout(() => {
-      setShowModal(true)
-    }, 500)
-  }, [])
-
   const cancelLongPress = useCallback(() => {
+    pressOriginRef.current = null
     if (longPressTimer.current) {
       clearTimeout(longPressTimer.current)
       longPressTimer.current = undefined
     }
   }, [])
+
+  const startLongPress = useCallback(
+    (clientX: number, clientY: number) => {
+      cancelLongPress()
+      pressOriginRef.current = { x: clientX, y: clientY }
+      longPressTimer.current = setTimeout(() => {
+        setShowModal(true)
+      }, 500)
+    },
+    [cancelLongPress],
+  )
+
+  const handlePointerDragCancel = useCallback(
+    (clientX: number, clientY: number) => {
+      const origin = pressOriginRef.current
+      if (!origin) return
+      if (
+        Math.abs(clientX - origin.x) > 8 ||
+        Math.abs(clientY - origin.y) > 8
+      ) {
+        cancelLongPress()
+      }
+    },
+    [cancelLongPress],
+  )
 
   // Scroll handler for search highlight (run on mount/trigger)
   useEffect(() => {
@@ -190,15 +214,20 @@ function VerseCard({
     <>
       <article
         ref={cardRef}
+        data-verse-idx={verseIndex}
         onClick={() => {
           if (isPlaying) {
             seekToVerse(verse.verseKey)
           }
         }}
-        onMouseDown={startLongPress}
+        onMouseDown={(e) => startLongPress(e.clientX, e.clientY)}
+        onMouseMove={(e) => handlePointerDragCancel(e.clientX, e.clientY)}
         onMouseUp={cancelLongPress}
         onMouseLeave={cancelLongPress}
-        onTouchStart={startLongPress}
+        onTouchStart={(e) => {
+          const touch = e.touches[0]
+          startLongPress(touch.clientX, touch.clientY)
+        }}
         onTouchEnd={cancelLongPress}
         onTouchMove={cancelLongPress}
         className={`p-3 rounded-lg transition-all duration-300 border-l-4 select-none ${

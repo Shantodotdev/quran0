@@ -186,39 +186,86 @@ body {
   }
 }
 
-/* Swipe transitions and animations */
+/* 3D physical book page & route transitions */
 .will-change-transform {
   will-change: transform, opacity;
 }
 
-@keyframes slide-in-from-right {
+.book-route-stage {
+  transform-style: preserve-3d;
+}
+
+@keyframes book-open {
   from {
-    transform: translate3d(100%, 0, 0);
-    opacity: 0.8;
+    opacity: 0.45;
+    transform: perspective(2000px) rotateY(-12deg) translate3d(18px, 0, -24px);
   }
   to {
-    transform: translate3d(0, 0, 0);
     opacity: 1;
+    transform: perspective(2000px) rotateY(0deg) translate3d(0, 0, 0);
   }
 }
 
-@keyframes slide-in-from-left {
+@keyframes book-close {
   from {
-    transform: translate3d(-100%, 0, 0);
-    opacity: 0.8;
+    opacity: 0.55;
+    transform: perspective(2000px) rotateY(10deg) translate3d(-14px, 0, -18px);
   }
   to {
-    transform: translate3d(0, 0, 0);
     opacity: 1;
+    transform: perspective(2000px) rotateY(0deg) translate3d(0, 0, 0);
   }
 }
 
-.animate-slide-in-from-right {
-  animation: slide-in-from-right 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+@keyframes book-tab-next {
+  from {
+    opacity: 0.55;
+    transform: perspective(2000px) rotateY(-8deg) translate3d(20px, 0, -12px);
+  }
+  to {
+    opacity: 1;
+    transform: perspective(2000px) rotateY(0deg) translate3d(0, 0, 0);
+  }
 }
 
-.animate-slide-in-from-left {
-  animation: slide-in-from-left 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+@keyframes book-tab-prev {
+  from {
+    opacity: 0.55;
+    transform: perspective(2000px) rotateY(8deg) translate3d(-20px, 0, -12px);
+  }
+  to {
+    opacity: 1;
+    transform: perspective(2000px) rotateY(0deg) translate3d(0, 0, 0);
+  }
+}
+
+.animate-book-open {
+  transform-origin: 0% 50%;
+  animation: book-open 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-book-close {
+  transform-origin: 100% 50%;
+  animation: book-close 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-book-tab-next {
+  transform-origin: 0% 50%;
+  animation: book-tab-next 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-book-tab-prev {
+  transform-origin: 100% 50%;
+  animation: book-tab-prev 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-book-open,
+  .animate-book-close,
+  .animate-book-tab-next,
+  .animate-book-tab-prev {
+    animation: none;
+  }
 }
 
 @keyframes pulse-highlight {
