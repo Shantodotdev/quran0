@@ -1,63 +1,97 @@
 import { describe, expect, it } from 'vitest'
 
 import { applyBookTurnFrame } from './book-page-turn'
-import type { BookTurnDomRefs } from './book-page-turn'
+import type { BookStageGeometry, BookTurnDomRefs } from './book-page-turn'
+
+const desktopGeometry: BookStageGeometry = {
+  stageTop: 80,
+  stageWidth: 1440,
+  stageHeight: 820,
+  colLeft: 384,
+  colWidth: 672,
+  padLeft: 24,
+  padRight: 24,
+  padTop: 32,
+  isWide: true,
+}
+
+const mobileGeometry: BookStageGeometry = {
+  stageTop: 80,
+  stageWidth: 390,
+  stageHeight: 760,
+  colLeft: 0,
+  colWidth: 390,
+  padLeft: 16,
+  padRight: 16,
+  padTop: 20,
+  isWide: false,
+}
 
 function createMockRefs(): BookTurnDomRefs {
+  const svgNS = 'http://www.w3.org/2000/svg'
   return {
-    leafEl: document.createElement('div'),
-    underEl: document.createElement('div'),
-    castShadowEl: document.createElement('div'),
-    frontSheenEl: document.createElement('div'),
-    frontFaceEl: document.createElement('div'),
-    backFaceEl: document.createElement('div'),
+    frontClipEl: document.createElement('div'),
+    flapClipEl: document.createElement('div'),
+    flapMirrorEl: document.createElement('div'),
+    underShadowPathEl: document.createElementNS(svgNS, 'path'),
+    underShadowGradEl: document.createElementNS(svgNS, 'linearGradient'),
+    frontBendPathEl: document.createElementNS(svgNS, 'path'),
+    frontBendGradEl: document.createElementNS(svgNS, 'linearGradient'),
+    flapDropShadowPathEl: document.createElementNS(svgNS, 'path'),
+    flapDropShadowGradEl: document.createElementNS(svgNS, 'linearGradient'),
+    flapCylinderPathEl: document.createElementNS(svgNS, 'path'),
+    flapCylinderGradEl: document.createElementNS(svgNS, 'linearGradient'),
   }
 }
 
-describe('applyBookTurnFrame', () => {
-  it('never sets opacity on the preserve-3d leaf container so 3D faces stay unflattened', () => {
+describe('applyBookTurnFrame (soft curved page peel)', () => {
+  it('leaves the page flat at rest and clears all peel overlays at endpoints', () => {
     const refs = createMockRefs()
 
-    applyBookTurnFrame(refs, 0.85, 'next', true)
+    applyBookTurnFrame(refs, 0, 'next', desktopGeometry)
+    expect(refs.frontClipEl?.style.clipPath).toBe('none')
+    expect(refs.flapClipEl?.style.opacity).toBe('0')
+    expect(refs.underShadowPathEl?.getAttribute('d')).toBe('')
 
-    expect(refs.leafEl?.style.opacity).toBe('')
-    expect(Number(refs.backFaceEl?.style.opacity)).toBeLessThan(1)
-    expect(Number(refs.backFaceEl?.style.opacity)).toBeGreaterThan(0)
+    applyBookTurnFrame(refs, 1, 'next', desktopGeometry)
+    expect(refs.flapClipEl?.style.opacity).toBe('0')
+    expect(refs.flapCylinderPathEl?.getAttribute('d')).toBe('')
   })
 
-  it('rotates past -90deg on desktop next turns and stays crisp on mobile prev turns', () => {
-    const desktopRefs = createMockRefs()
-    applyBookTurnFrame(desktopRefs, 1, 'next', true)
-    expect(desktopRefs.leafEl?.style.transform).toMatch(
-      /rotateY\(-158(\.0+)?deg\)/,
-    )
-
-    const mobilePrevStart = createMockRefs()
-    applyBookTurnFrame(mobilePrevStart, 0, 'prev', false)
-    expect(mobilePrevStart.leafEl?.style.transform).toMatch(
-      /rotateY\(-88(\.0+)?deg\)/,
-    )
-
-    const mobilePrevEnd = createMockRefs()
-    applyBookTurnFrame(mobilePrevEnd, 1, 'prev', false)
-    expect(mobilePrevEnd.leafEl?.style.transform).toMatch(
-      /rotateY\(0(\.0+)?deg\)/,
-    )
-  })
-
-  it('animates cast shadow and paper fold sheen during mid-turn and clears at rest', () => {
+  it('peels along a curved multi-point Bezier arc from the top-right with mirrored back flap', () => {
     const refs = createMockRefs()
 
-    applyBookTurnFrame(refs, 0, 'next', true)
-    expect(Number(refs.castShadowEl?.style.opacity)).toBe(0)
-    expect(Number(refs.frontSheenEl?.style.opacity)).toBe(0)
+    applyBookTurnFrame(refs, 0.35, 'next', desktopGeometry)
 
-    applyBookTurnFrame(refs, 0.4, 'next', true)
-    expect(Number(refs.castShadowEl?.style.opacity)).toBeGreaterThan(0.1)
-    expect(Number(refs.frontSheenEl?.style.opacity)).toBeGreaterThan(0.5)
+    const frontClip = refs.frontClipEl?.style.clipPath ?? ''
+    const flapClip = refs.flapClipEl?.style.clipPath ?? ''
 
-    applyBookTurnFrame(refs, 1, 'next', true)
-    expect(Number(refs.castShadowEl?.style.opacity)).toBe(0)
-    expect(Number(refs.frontSheenEl?.style.opacity)).toBe(0)
+    // Multi-point Bezier curve has > 10 vertices along the curved crease
+    expect(frontClip.startsWith('polygon(')).toBe(true)
+    expect(frontClip.split(',').length).toBeGreaterThan(10)
+    expect(flapClip.startsWith('polygon(')).toBe(true)
+    expect(flapClip.split(',').length).toBeGreaterThan(10)
+    expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
+
+    // Mirrored back face uses an exact 2D reflection matrix
+    expect(refs.flapMirrorEl?.style.transform).toContain('matrix(')
+
+    // Cast shadow and cylindrical paper highlight paths are populated
+    expect(refs.underShadowPathEl?.getAttribute('d')).toContain('M ')
+    expect(refs.flapCylinderPathEl?.getAttribute('d')).toContain('M ')
+    expect(refs.flapDropShadowPathEl?.getAttribute('d')).toContain('M ')
+  })
+
+  it('unrolls smoothly in reverse on previous-page turns on mobile', () => {
+    const refs = createMockRefs()
+
+    applyBookTurnFrame(refs, 0.5, 'prev', mobileGeometry)
+    expect(refs.frontClipEl?.style.clipPath.startsWith('polygon(')).toBe(true)
+    expect(Number(refs.flapClipEl?.style.opacity)).toBe(1)
+
+    // At p=1 for prev, the incoming page lays completely flat
+    applyBookTurnFrame(refs, 1, 'prev', mobileGeometry)
+    expect(refs.frontClipEl?.style.clipPath).toBe('none')
+    expect(refs.flapClipEl?.style.opacity).toBe('0')
   })
 })

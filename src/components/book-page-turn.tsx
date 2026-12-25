@@ -9,6 +9,8 @@ export type BookTurnDirection = 'next' | 'prev'
 
 export interface BookStageGeometry {
   stageTop: number
+  stageWidth: number
+  stageHeight: number
   colLeft: number
   colWidth: number
   padLeft: number
@@ -32,45 +34,74 @@ export interface BookTurnSession {
   id: number
   direction: BookTurnDirection
   geometry: BookStageGeometry
-  /** Page resting underneath during the 3D flip */
+  /** Vertical drag origin ratio (0 = top, 1 = bottom). Defaults near top (0.14). */
+  grabYRatio: number
+  /** Page resting underneath (Surah N+1 for next, Surah N for prev) */
   underSheet: BookSheetSlice
-  /** Page lifting and rotating around the left spine */
-  turningSheet: BookSheetSlice
+  /** Page being peeled/unrolled (Surah N for next, Surah N-1 for prev) */
+  topSheet: BookSheetSlice
 }
 
 export interface BookTurnDomRefs {
-  leafEl: HTMLDivElement | null
-  underEl: HTMLDivElement | null
-  castShadowEl: HTMLDivElement | null
-  frontSheenEl: HTMLDivElement | null
-  frontFaceEl: HTMLDivElement | null
-  backFaceEl: HTMLDivElement | null
+  /** Clipped front face of the peeling page */
+  frontClipEl: HTMLDivElement | null
+  /** Full-viewport container clipped to the curved curled-over paper back */
+  flapClipEl: HTMLDivElement | null
+  /** Reflected translucent reverse copy of the page inside the curled flap */
+  flapMirrorEl: HTMLDivElement | null
+  /** SVG path for soft shadow cast onto the revealed page underneath */
+  underShadowPathEl: SVGPathElement | null
+  /** SVG linearGradient for the under-page cast shadow */
+  underShadowGradEl: SVGLinearGradientElement | null
+  /** SVG path for subtle bend shadow on the front edge right before the curl */
+  frontBendPathEl: SVGPathElement | null
+  /** SVG linearGradient for the front edge curl-up shading */
+  frontBendGradEl: SVGLinearGradientElement | null
+  /** SVG path for soft drop shadow cast by the curled flap onto the page below */
+  flapDropShadowPathEl: SVGPathElement | null
+  /** SVG linearGradient for the curled flap drop shadow */
+  flapDropShadowGradEl: SVGLinearGradientElement | null
+  /** SVG path for the cylindrical paper highlight & shading on the curled flap */
+  flapCylinderPathEl: SVGPathElement | null
+  /** SVG linearGradient for the cylindrical paper highlight */
+  flapCylinderGradEl: SVGLinearGradientElement | null
 }
 
+interface Point {
+  x: number
+  y: number
+}
+
+const CURVE_SAMPLES = 10
+
 /**
- * Measures the active reading column inside <main> and the bottom edge of the
- * sticky navbar so the 3D book sheets align pixel-for-pixel with live content.
+ * Measures the active reading column inside <main> and the full viewport stage
+ * below the sticky navbar so curved page peels align pixel-for-pixel.
  */
 export function measureBookStageGeometry(
   contentEl: HTMLElement | null,
 ): BookStageGeometry {
-  const fallbackWidth = Math.min(window.innerWidth, 672)
-  const fallbackLeft = Math.max(0, (window.innerWidth - fallbackWidth) / 2)
+  const stageWidth = window.innerWidth
+  const fallbackWidth = Math.min(stageWidth, 672)
+  const fallbackLeft = Math.max(0, (stageWidth - fallbackWidth) / 2)
 
   const navHeader = document.querySelector('body > div > header')
   const stageTop = navHeader
     ? Math.max(0, Math.round(navHeader.getBoundingClientRect().bottom))
     : 80
+  const stageHeight = Math.max(320, window.innerHeight - stageTop)
 
   const mainEl = contentEl?.closest('main')
   if (!mainEl) {
     return {
       stageTop,
+      stageWidth,
+      stageHeight,
       colLeft: fallbackLeft,
       colWidth: fallbackWidth,
-      padLeft: window.innerWidth >= 640 ? 24 : 16,
-      padRight: window.innerWidth >= 640 ? 24 : 16,
-      padTop: window.innerWidth >= 640 ? 32 : 20,
+      padLeft: stageWidth >= 640 ? 24 : 16,
+      padRight: stageWidth >= 640 ? 24 : 16,
+      padTop: stageWidth >= 640 ? 32 : 20,
       isWide: fallbackLeft >= 72,
     }
   }
@@ -83,6 +114,8 @@ export function measureBookStageGeometry(
 
   return {
     stageTop,
+    stageWidth,
+    stageHeight,
     colLeft: rect.left,
     colWidth: rect.width,
     padLeft,
@@ -94,7 +127,7 @@ export function measureBookStageGeometry(
 
 /**
  * Captures only the currently visible slice of a surah page (at most ~10-12
- * verses) so even 286-verse surahs stay locked at 60/120fps during 3D turns.
+ * verses) so even 286-verse surahs stay locked at 60/120fps during page curls.
  */
 export function captureVisibleSheetSlice(
   contentEl: HTMLElement | null,
@@ -186,100 +219,415 @@ export function createTopSheetSlice(
 }
 
 /**
- * Applies a single 3D physical book frame directly to DOM refs at 60/120fps
- * without triggering React re-renders.
+ * Clips a convex polygon against half-plane (p.x * nx + p.y * ny <= limit).
+ */
+function clipPolygonHalfPlane(
+  poly: Array<Point>,
+  nx: number,
+  ny: number,
+  limit: number,
+): Array<Point> {
+  if (poly.length === 0) return []
+  const output: Array<Point> = []
+
+  for (let i = 0; i < poly.length; i++) {
+    const curr = poly[i]
+    const prev = poly[(i + poly.length - 1) % poly.length]
+    const dCurr = curr.x * nx + curr.y * ny - limit
+    const dPrev = prev.x * nx + prev.y * ny - limit
+    const currInside = dCurr <= 1e-4
+    const prevInside = dPrev <= 1e-4
+
+    if (currInside !== prevInside) {
+      const denom = dPrev - dCurr
+      const t = Math.abs(denom) > 1e-6 ? dPrev / denom : 0.5
+      output.push({
+        x: prev.x + (curr.x - prev.x) * t,
+        y: prev.y + (curr.y - prev.y) * t,
+      })
+    }
+
+    if (currInside) {
+      output.push(curr)
+    }
+  }
+
+  return output
+}
+
+function reflectPoint(p: Point, nx: number, ny: number, c: number): Point {
+  const d = p.x * nx + p.y * ny - c
+  return {
+    x: p.x - 2 * d * nx,
+    y: p.y - 2 * d * ny,
+  }
+}
+
+function sampleQuadBezier(
+  a: Point,
+  ctrl: Point,
+  b: Point,
+  steps: number,
+): Array<Point> {
+  const pts: Array<Point> = []
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps
+    const inv = 1 - t
+    pts.push({
+      x: inv * inv * a.x + 2 * inv * t * ctrl.x + t * t * b.x,
+      y: inv * inv * a.y + 2 * inv * t * ctrl.y + t * t * b.y,
+    })
+  }
+  return pts
+}
+
+/**
+ * Replaces the straight edge on line (x*nx + y*ny = c) inside a clipped
+ * convex polygon with a softly bowed quadratic Bezier arc so the paper crease
+ * curves naturally instead of folding like sharp origami.
+ */
+function bowPolygonCreaseEdge(
+  poly: Array<Point>,
+  nx: number,
+  ny: number,
+  c: number,
+  bowAmount: number,
+): { polygon: Array<Point>; a: Point; b: Point; ctrl: Point } | null {
+  if (poly.length < 3) return null
+
+  const onLineIndices: Array<number> = []
+  for (let i = 0; i < poly.length; i++) {
+    const d = Math.abs(poly[i].x * nx + poly[i].y * ny - c)
+    if (d < 0.75) {
+      onLineIndices.push(i)
+    }
+  }
+
+  if (onLineIndices.length < 2) return null
+
+  // Find the consecutive edge (i -> next) lying on the fold line
+  let edgeStart = -1
+  let edgeEnd = -1
+  for (const idx of onLineIndices) {
+    const next = (idx + 1) % poly.length
+    if (onLineIndices.includes(next)) {
+      edgeStart = idx
+      edgeEnd = next
+      break
+    }
+  }
+
+  if (edgeStart === -1 || edgeEnd === -1) return null
+
+  const a = poly[edgeStart]
+  const b = poly[edgeEnd]
+  const midX = (a.x + b.x) * 0.5
+  const midY = (a.y + b.y) * 0.5
+  const ctrl: Point = {
+    x: midX + nx * bowAmount,
+    y: midY + ny * bowAmount,
+  }
+
+  const arc = sampleQuadBezier(a, ctrl, b, CURVE_SAMPLES)
+  const curved: Array<Point> = []
+
+  // Traverse all vertices in order, splicing the curved arc between edgeStart and edgeEnd
+  for (let i = 0; i < poly.length; i++) {
+    if (i === edgeStart) {
+      for (const pt of arc) {
+        curved.push(pt)
+      }
+    } else if (i === edgeEnd) {
+      // Already included as the final point of `arc`
+      continue
+    } else {
+      curved.push(poly[i])
+    }
+  }
+
+  return { polygon: curved, a, b, ctrl }
+}
+
+function toCssPolygon(pts: Array<Point>): string {
+  return `polygon(${pts.map((p) => `${p.x.toFixed(1)}px ${p.y.toFixed(1)}px`).join(', ')})`
+}
+
+function toSvgPath(pts: Array<Point>): string {
+  if (pts.length === 0) return ''
+  const [first, ...rest] = pts
+  return `M ${first.x.toFixed(1)} ${first.y.toFixed(1)} ${rest.map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')} Z`
+}
+
+function setLinearGradientCoords(
+  el: SVGLinearGradientElement | null,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+) {
+  if (!el) return
+  el.setAttribute('x1', x1.toFixed(1))
+  el.setAttribute('y1', y1.toFixed(1))
+  el.setAttribute('x2', x2.toFixed(1))
+  el.setAttribute('y2', y2.toFixed(1))
+}
+
+/**
+ * Applies a single frame of the soft, curvy paper page-peel directly to DOM
+ * and SVG refs at 60/120fps without triggering React re-renders.
  *
  * Progress `p` runs from 0 (resting flat on current page) to 1 (turn complete).
+ * Peels smoothly from the top-right corner like opening a flexible book page.
  */
 export function applyBookTurnFrame(
   refs: BookTurnDomRefs,
   progress: number,
   direction: BookTurnDirection,
-  isWide: boolean,
+  geometry: BookStageGeometry,
+  grabYRatio = 0.14,
 ) {
   const p = Math.max(0, Math.min(1, progress))
-  const liftArc = Math.sin(p * Math.PI)
+  // Effective peel amount `u`: 0 = top sheet flat, 1 = top sheet completely peeled away.
+  // For 'next', topSheet (current surah) peels 0 -> 1.
+  // For 'prev', topSheet (previous surah) unrolls 1 -> 0 back onto the book.
+  const u = direction === 'next' ? p : 1 - p
 
-  // On wide viewports (desktop), rotate past -90deg so the page physically folds
-  // onto the left half of the open spread. On narrow screens (mobile), start prev
-  // right inside -88deg so the front face sweeps in on the very first pixel dragged.
-  let angle: number
-  let leafOpacity = 1
+  const W = geometry.colWidth
+  const H = geometry.stageHeight
+  const ox = geometry.colLeft
 
-  if (direction === 'next') {
-    const maxAngle = isWide ? 158 : 104
-    angle = -p * maxAngle
-    if (isWide) {
-      // Smoothly dissolve the flipped reverse sheet into the left margin near end.
-      leafOpacity = p > 0.72 ? Math.max(0, 1 - (p - 0.72) / 0.28) : 1
-    } else {
-      leafOpacity = p > 0.84 ? Math.max(0, 1 - (p - 0.84) / 0.16) : 1
+  const clearOverlayPaths = () => {
+    if (refs.flapClipEl) {
+      refs.flapClipEl.style.clipPath = 'polygon(0 0, 0 0, 0 0)'
+      refs.flapClipEl.style.opacity = '0'
     }
-  } else {
-    const startAngle = isWide ? -158 : -88
-    angle = startAngle * (1 - p)
-    if (isWide) {
-      leafOpacity = p < 0.18 ? Math.min(1, p / 0.18) : 1
+    if (refs.underShadowPathEl) refs.underShadowPathEl.setAttribute('d', '')
+    if (refs.frontBendPathEl) refs.frontBendPathEl.setAttribute('d', '')
+    if (refs.flapDropShadowPathEl) {
+      refs.flapDropShadowPathEl.setAttribute('d', '')
+    }
+    if (refs.flapCylinderPathEl) refs.flapCylinderPathEl.setAttribute('d', '')
+  }
+
+  if (u <= 0.002) {
+    if (refs.frontClipEl) {
+      refs.frontClipEl.style.clipPath = 'none'
+    }
+    clearOverlayPaths()
+    return
+  }
+
+  if (u >= 0.998) {
+    if (refs.frontClipEl) {
+      refs.frontClipEl.style.clipPath = 'polygon(0 0, 0 0, 0 0)'
+    }
+    clearOverlayPaths()
+    return
+  }
+
+  // Diagonal peel angle tilted from the top-right corner so the top always opens
+  // first with a graceful, natural arc; adapts gently to where the user grabbed.
+  const clampedGrab = Math.max(0, Math.min(1, grabYRatio))
+  const startTiltDeg = 33 - clampedGrab * 15 // ~31deg from top, ~18deg from bottom
+  const tiltDeg = startTiltDeg * (1 - 0.48 * u)
+  const phi = (tiltDeg * Math.PI) / 180
+
+  // Unit normal pointing toward the peeled top-right corner
+  const nx = Math.cos(phi)
+  const ny = -Math.sin(phi)
+
+  const pageRect: Array<Point> = [
+    { x: 0, y: 0 },
+    { x: W, y: 0 },
+    { x: W, y: H },
+    { x: 0, y: H },
+  ]
+
+  // Project extremes onto normal so u=0 touches top-right (W,0) and u=1 clears bottom-left (0,H)
+  const sMax = W * nx
+  const sMin = H * ny
+  const c = sMax - u * (sMax - sMin)
+
+  // Gentle organic curve arch along the fold line (peaks mid-turn, zero at endpoints)
+  const arcBell = Math.sin(u * Math.PI)
+  const bow = Math.min(26, W * 0.042) * arcBell
+
+  // 1. Unpeeled remaining front sheet of topSheet (page-local coordinates)
+  const unpeeledRaw = clipPolygonHalfPlane(pageRect, nx, ny, c)
+  const unpeeledCurved = bowPolygonCreaseEdge(unpeeledRaw, nx, ny, c, bow)
+
+  if (refs.frontClipEl) {
+    if (unpeeledCurved) {
+      refs.frontClipEl.style.clipPath = toCssPolygon(unpeeledCurved.polygon)
+    } else if (unpeeledRaw.length >= 3) {
+      refs.frontClipEl.style.clipPath = toCssPolygon(unpeeledRaw)
     } else {
-      leafOpacity = p < 0.04 ? Math.min(1, p / 0.04) : 1
+      refs.frontClipEl.style.clipPath = 'polygon(0 0, 0 0, 0 0)'
     }
   }
 
-  const liftZ = liftArc * (isWide ? 24 : 14)
+  // 2. Peeled portion bounded to a realistic soft paper curl width so it rolls
+  // gracefully like flexible paper rather than stretching flat across the screen
+  const maxCurlWidth = Math.min(W * 0.56, geometry.isWide ? 280 : 210)
+  const peeledAll = clipPolygonHalfPlane(pageRect, -nx, -ny, -c)
+  const peeledStrip = clipPolygonHalfPlane(peeledAll, nx, ny, c + maxCurlWidth)
 
-  // Keep leafEl opacity untouched (always 1) because opacity < 1 forces
-  // transform-style: flat per CSS Transforms 2 spec, flattening the 3D back face.
-  if (refs.leafEl) {
-    refs.leafEl.style.transform = `translate3d(0, 0, ${liftZ.toFixed(2)}px) rotateY(${angle.toFixed(2)}deg)`
+  if (peeledStrip.length < 3 || !unpeeledCurved) {
+    clearOverlayPaths()
+    return
   }
 
-  // Apply face fade directly on the terminal front/back faces instead.
-  const faceOpacityStr = leafOpacity.toFixed(3)
-  if (refs.frontFaceEl) {
-    refs.frontFaceEl.style.opacity = faceOpacityStr
-  }
-  if (refs.backFaceEl) {
-    refs.backFaceEl.style.opacity = faceOpacityStr
-  }
+  // Reflect peeled strip across the fold line into full-viewport stage coordinates
+  // so on desktop the curved flap swings freely past the left column edge unclipped.
+  const reflectedRaw = peeledStrip.map((pt) => {
+    const r = reflectPoint(pt, nx, ny, c)
+    return { x: r.x + ox, y: r.y }
+  })
 
-  // Subtle depth settle on the page resting underneath.
-  if (refs.underEl) {
-    const reveal = direction === 'next' ? p : 1 - p
-    const scale = 0.986 + 0.014 * reveal
-    refs.underEl.style.transform = `scale(${scale.toFixed(4)})`
-  }
+  // Apply the exact same curved Bezier arc along the fold edge (in stage coords)
+  // so front page and curled back flap meet with 0px seam!
+  const cStage = c + ox * nx
+  const reflectedCurved = bowPolygonCreaseEdge(
+    reflectedRaw,
+    nx,
+    ny,
+    cStage,
+    bow,
+  )
+  const flapPoly = reflectedCurved ? reflectedCurved.polygon : reflectedRaw
 
-  // Cast shadow tracks the physical projected edge of the lifting page (cos(angle)).
-  if (refs.castShadowEl) {
-    const angleRad = (Math.abs(angle) * Math.PI) / 180
-    const projectedCoverage = angleRad < Math.PI / 2 ? Math.cos(angleRad) : 0
-    const shadowWidthPct = Math.min(100, projectedCoverage * 100 + 22)
+  // Softly fade the trailing roll only right as it starts/finishes
+  const edgeFade =
+    u < 0.05 ? u / 0.05 : u > 0.9 ? Math.max(0, (1 - u) / 0.1) : 1
 
-    let shadowOpacity: number
-    if (direction === 'next') {
-      const rampIn = Math.min(1, p * 7)
-      const fadeOut = Math.max(0, 1 - p * 1.15)
-      shadowOpacity = rampIn * fadeOut * 0.58
-    } else {
-      const rampIn = Math.min(1, p * 1.4)
-      const settleOut = p > 0.88 ? Math.max(0, 1 - (p - 0.88) / 0.12) : 1
-      shadowOpacity = rampIn * settleOut * 0.48
-    }
-
-    refs.castShadowEl.style.opacity = shadowOpacity.toFixed(3)
-    refs.castShadowEl.style.width = `${shadowWidthPct.toFixed(1)}%`
+  if (refs.flapClipEl) {
+    refs.flapClipEl.style.clipPath = toCssPolygon(flapPoly)
+    refs.flapClipEl.style.opacity = edgeFade.toFixed(3)
   }
 
-  // Paper fold sheen & spine crease highlight on the front face.
-  if (refs.frontSheenEl) {
-    refs.frontSheenEl.style.opacity = (liftArc * 0.9).toFixed(3)
+  // Exact 2D reflection matrix for the translucent mirrored reverse side of the page
+  if (refs.flapMirrorEl) {
+    const a = 1 - 2 * nx * nx
+    const b = -2 * nx * ny
+    const d = 1 - 2 * ny * ny
+    const tx = 2 * c * nx
+    const ty = 2 * c * ny
+    refs.flapMirrorEl.style.transform = `matrix(${a.toFixed(5)}, ${b.toFixed(5)}, ${b.toFixed(5)}, ${d.toFixed(5)}, ${tx.toFixed(2)}, ${ty.toFixed(2)})`
   }
 
-  // Soft outer-edge drop shadow while lifted off the page stack.
-  if (refs.frontFaceEl) {
-    const edgeAlpha = (liftArc * 0.42).toFixed(3)
-    const edgeBlur = (10 + liftArc * 28).toFixed(1)
-    refs.frontFaceEl.style.boxShadow = `12px 0 ${edgeBlur}px -4px rgba(0, 0, 0, ${edgeAlpha})`
+  // Compute the fold line midpoint in stage coordinates for directional lighting
+  const foldA = { x: unpeeledCurved.a.x + ox, y: unpeeledCurved.a.y }
+  const foldB = { x: unpeeledCurved.b.x + ox, y: unpeeledCurved.b.y }
+  const foldMidX = (foldA.x + foldB.x) * 0.5 + nx * bow * 0.5
+  const foldMidY = (foldA.y + foldB.y) * 0.5 + ny * bow * 0.5
+
+  // 3. Cylindrical paper highlight & crease shading across the curved curled flap
+  const curlVisualDepth = Math.min(maxCurlWidth, 160 + arcBell * 80)
+  if (refs.flapCylinderPathEl) {
+    refs.flapCylinderPathEl.setAttribute('d', toSvgPath(flapPoly))
+    refs.flapCylinderPathEl.setAttribute('opacity', edgeFade.toFixed(3))
+    setLinearGradientCoords(
+      refs.flapCylinderGradEl,
+      foldMidX,
+      foldMidY,
+      foldMidX - nx * curlVisualDepth,
+      foldMidY - ny * curlVisualDepth,
+    )
+  }
+
+  // 4. Soft curved cast shadow on the revealed under-page (hugging the peeled side of L)
+  const underShadowWidth = 42 + arcBell * 48
+  const stageRect: Array<Point> = pageRect.map((pt) => ({
+    x: pt.x + ox,
+    y: pt.y,
+  }))
+  const underShadowStripRaw = clipPolygonHalfPlane(
+    clipPolygonHalfPlane(stageRect, -nx, -ny, -cStage),
+    nx,
+    ny,
+    cStage + underShadowWidth,
+  )
+  const underShadowCurved = bowPolygonCreaseEdge(
+    underShadowStripRaw,
+    nx,
+    ny,
+    cStage,
+    bow,
+  )
+  if (refs.underShadowPathEl) {
+    const shadowPts = underShadowCurved
+      ? underShadowCurved.polygon
+      : underShadowStripRaw
+    refs.underShadowPathEl.setAttribute(
+      'd',
+      shadowPts.length >= 3 ? toSvgPath(shadowPts) : '',
+    )
+    refs.underShadowPathEl.setAttribute(
+      'opacity',
+      (edgeFade * (0.55 + arcBell * 0.45)).toFixed(3),
+    )
+    setLinearGradientCoords(
+      refs.underShadowGradEl,
+      foldMidX,
+      foldMidY,
+      foldMidX + nx * underShadowWidth,
+      foldMidY + ny * underShadowWidth,
+    )
+  }
+
+  // 5. Subtle curl-up shading right on the front page before it bends over
+  const frontBendWidth = 28 + arcBell * 24
+  const frontBendRaw = clipPolygonHalfPlane(
+    clipPolygonHalfPlane(stageRect, nx, ny, cStage),
+    -nx,
+    -ny,
+    -(cStage - frontBendWidth),
+  )
+  const frontBendCurved = bowPolygonCreaseEdge(
+    frontBendRaw,
+    nx,
+    ny,
+    cStage,
+    bow,
+  )
+  if (refs.frontBendPathEl) {
+    const bendPts = frontBendCurved ? frontBendCurved.polygon : frontBendRaw
+    refs.frontBendPathEl.setAttribute(
+      'd',
+      bendPts.length >= 3 ? toSvgPath(bendPts) : '',
+    )
+    refs.frontBendPathEl.setAttribute(
+      'opacity',
+      (edgeFade * (0.4 + arcBell * 0.6)).toFixed(3),
+    )
+    setLinearGradientCoords(
+      refs.frontBendGradEl,
+      foldMidX,
+      foldMidY,
+      foldMidX - nx * frontBendWidth,
+      foldMidY - ny * frontBendWidth,
+    )
+  }
+
+  // 6. Floating drop shadow cast by the curled flap onto the page underneath it
+  const flapShadowOffset = 18 + arcBell * 26
+  const shiftedFlapShadow = flapPoly.map((pt) => ({
+    x: pt.x - nx * flapShadowOffset,
+    y: pt.y - ny * flapShadowOffset,
+  }))
+  if (refs.flapDropShadowPathEl) {
+    refs.flapDropShadowPathEl.setAttribute('d', toSvgPath(shiftedFlapShadow))
+    refs.flapDropShadowPathEl.setAttribute(
+      'opacity',
+      (edgeFade * (0.35 + arcBell * 0.5)).toFixed(3),
+    )
+    setLinearGradientCoords(
+      refs.flapDropShadowGradEl,
+      foldMidX,
+      foldMidY,
+      foldMidX - nx * (curlVisualDepth + flapShadowOffset),
+      foldMidY - ny * (curlVisualDepth + flapShadowOffset),
+    )
   }
 }
 
@@ -290,38 +638,50 @@ interface BookPageTurnOverlayProps {
 }
 
 /**
- * Full-viewport 3D physical book overlay rendered via portal.
+ * Full-viewport soft curved page-peel overlay rendered via portal.
  *
- * Uses the entire viewport width as the 3D perspective stage (no narrow
- * max-w-2xl overflow clipping) while aligning the pages to the exact measured
- * reading column so desktop pages turn freely into the open left spread.
+ * Peels like a real flexible paper sheet opening from the top-right corner
+ * with a curved Bezier crease, cylindrical paper highlight, subtle mirrored
+ * page translucency, and floating directional shadows—never clipped at the
+ * narrow desktop column boundary.
  */
 export function BookPageTurnOverlay({
   session,
   initialProgress,
   onRefsReady,
 }: BookPageTurnOverlayProps) {
-  const leafRef = useRef<HTMLDivElement>(null)
-  const underRef = useRef<HTMLDivElement>(null)
-  const castShadowRef = useRef<HTMLDivElement>(null)
-  const frontSheenRef = useRef<HTMLDivElement>(null)
-  const frontFaceRef = useRef<HTMLDivElement>(null)
-  const backFaceRef = useRef<HTMLDivElement>(null)
+  const frontClipRef = useRef<HTMLDivElement>(null)
+  const flapClipRef = useRef<HTMLDivElement>(null)
+  const flapMirrorRef = useRef<HTMLDivElement>(null)
+  const underShadowPathRef = useRef<SVGPathElement>(null)
+  const underShadowGradRef = useRef<SVGLinearGradientElement>(null)
+  const frontBendPathRef = useRef<SVGPathElement>(null)
+  const frontBendGradRef = useRef<SVGLinearGradientElement>(null)
+  const flapDropShadowPathRef = useRef<SVGPathElement>(null)
+  const flapDropShadowGradRef = useRef<SVGLinearGradientElement>(null)
+  const flapCylinderPathRef = useRef<SVGPathElement>(null)
+  const flapCylinderGradRef = useRef<SVGLinearGradientElement>(null)
 
   useEffect(() => {
     const refs: BookTurnDomRefs = {
-      leafEl: leafRef.current,
-      underEl: underRef.current,
-      castShadowEl: castShadowRef.current,
-      frontSheenEl: frontSheenRef.current,
-      frontFaceEl: frontFaceRef.current,
-      backFaceEl: backFaceRef.current,
+      frontClipEl: frontClipRef.current,
+      flapClipEl: flapClipRef.current,
+      flapMirrorEl: flapMirrorRef.current,
+      underShadowPathEl: underShadowPathRef.current,
+      underShadowGradEl: underShadowGradRef.current,
+      frontBendPathEl: frontBendPathRef.current,
+      frontBendGradEl: frontBendGradRef.current,
+      flapDropShadowPathEl: flapDropShadowPathRef.current,
+      flapDropShadowGradEl: flapDropShadowGradRef.current,
+      flapCylinderPathEl: flapCylinderPathRef.current,
+      flapCylinderGradEl: flapCylinderGradRef.current,
     }
     applyBookTurnFrame(
       refs,
       initialProgress,
       session.direction,
-      session.geometry.isWide,
+      session.geometry,
+      session.grabYRatio,
     )
     onRefsReady(refs)
   }, [session, initialProgress, onRefsReady])
@@ -330,9 +690,8 @@ export function BookPageTurnOverlay({
     return null
   }
 
-  const { geometry, underSheet, turningSheet } = session
-  const perspectiveOriginX = geometry.colLeft + geometry.colWidth * 0.48
-  const perspectiveDepth = geometry.isWide ? 2200 : 1650
+  const { geometry, underSheet, topSheet } = session
+  const gradSuffix = String(session.id)
 
   return createPortal(
     <div
@@ -340,122 +699,146 @@ export function BookPageTurnOverlay({
       className="fixed inset-x-0 bottom-0 z-30 pointer-events-none select-none overflow-hidden"
       style={{ top: `${geometry.stageTop}px` }}
     >
-      {/* Full-viewport 3D perspective stage centered on the reading column */}
-      <div
-        className="relative h-full w-full"
-        style={{
-          perspective: `${perspectiveDepth}px`,
-          perspectiveOrigin: `${perspectiveOriginX}px 45%`,
-        }}
-      >
-        {/* Under-sheet: static page resting beneath the turning leaf */}
+      <div className="relative h-full w-full">
+        {/* Layer 1: Revealed page sitting crisp and steady underneath */}
         <div
           className="absolute top-0 bottom-0 overflow-hidden bg-(--app-bg)"
           style={{
             left: `${geometry.colLeft}px`,
             width: `${geometry.colWidth}px`,
+            paddingLeft: `${geometry.padLeft}px`,
+            paddingRight: `${geometry.padRight}px`,
           }}
         >
-          <div
-            ref={underRef}
-            className="h-full w-full will-change-transform origin-center"
-            style={{
-              paddingLeft: `${geometry.padLeft}px`,
-              paddingRight: `${geometry.padRight}px`,
-            }}
-          >
-            <BookSheetContent slice={underSheet} />
-          </div>
-
-          {/* Dynamic shadow cast by the lifting page onto the under-page */}
-          <div
-            ref={castShadowRef}
-            className="pointer-events-none absolute inset-y-0 left-0 will-change-[opacity,width]"
-            style={{
-              opacity: 0,
-              background:
-                'linear-gradient(to right, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.32) 48%, transparent 100%)',
-            }}
-          />
+          <BookSheetContent slice={underSheet} />
         </div>
 
-        {/* Turning 3D book leaf pivoting around the left binding spine */}
+        {/* Layer 2: Cast shadow on revealed page + floating shadow under curled flap */}
+        <svg
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          width={geometry.stageWidth}
+          height={geometry.stageHeight}
+        >
+          <defs>
+            <linearGradient
+              ref={underShadowGradRef}
+              id={`book-under-shadow-${gradSuffix}`}
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.42)" />
+              <stop offset="35%" stopColor="rgba(0, 0, 0, 0.16)" />
+              <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
+            </linearGradient>
+          </defs>
+          <path
+            ref={underShadowPathRef}
+            fill={`url(#book-under-shadow-${gradSuffix})`}
+          />
+        </svg>
+
+        {/* Layer 3: Unpeeled front face of the peeling page, clipped along curved crease */}
         <div
-          ref={leafRef}
-          className="absolute top-0 bottom-0 will-change-transform"
+          ref={frontClipRef}
+          className="absolute top-0 bottom-0 overflow-hidden bg-(--app-bg) will-change-[clip-path]"
           style={{
             left: `${geometry.colLeft}px`,
             width: `${geometry.colWidth}px`,
-            transformOrigin: '0% 50%',
-            transformStyle: 'preserve-3d',
+            paddingLeft: `${geometry.padLeft}px`,
+            paddingRight: `${geometry.padRight}px`,
           }}
         >
-          {/* Front face of the turning page */}
+          <BookSheetContent slice={topSheet} />
+        </div>
+
+        {/* Layer 4: Subtle front curl-up bend shading + floating shadow under curled flap */}
+        <svg
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          width={geometry.stageWidth}
+          height={geometry.stageHeight}
+        >
+          <defs>
+            <linearGradient
+              ref={frontBendGradRef}
+              id={`book-front-bend-${gradSuffix}`}
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.2)" />
+              <stop offset="45%" stopColor="rgba(0, 0, 0, 0.05)" />
+              <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
+            </linearGradient>
+            <linearGradient
+              ref={flapDropShadowGradRef}
+              id={`book-flap-shadow-${gradSuffix}`}
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.3)" />
+              <stop offset="55%" stopColor="rgba(0, 0, 0, 0.14)" />
+              <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
+            </linearGradient>
+          </defs>
+          <path
+            ref={frontBendPathRef}
+            fill={`url(#book-front-bend-${gradSuffix})`}
+          />
+          <path
+            ref={flapDropShadowPathRef}
+            fill={`url(#book-flap-shadow-${gradSuffix})`}
+          />
+        </svg>
+
+        {/* Layer 5: Curled-over soft paper back flap (full-viewport unclipped!) */}
+        <div
+          ref={flapClipRef}
+          className="absolute inset-0 bg-(--app-surface) will-change-[clip-path,opacity]"
+          style={{ clipPath: 'polygon(0 0, 0 0, 0 0)', opacity: 0 }}
+        >
+          {/* Faint mirrored reverse bleed-through of the actual page text */}
           <div
-            ref={frontFaceRef}
-            className="absolute inset-0 overflow-hidden bg-(--app-bg) rounded-r-md"
+            className="absolute top-0 bottom-0"
             style={{
-              backfaceVisibility: 'hidden',
-              WebkitBackfaceVisibility: 'hidden',
-              paddingLeft: `${geometry.padLeft}px`,
-              paddingRight: `${geometry.padRight}px`,
+              left: `${geometry.colLeft}px`,
+              width: `${geometry.colWidth}px`,
             }}
           >
-            <BookSheetContent slice={turningSheet} />
-
-            {/* Tactile spine-crease shading & paper curvature sheen */}
             <div
-              ref={frontSheenRef}
-              className="pointer-events-none absolute inset-0"
+              ref={flapMirrorRef}
+              className="h-full w-full opacity-[0.16] will-change-transform"
               style={{
-                opacity: 0,
-                background:
-                  'linear-gradient(to right, rgba(0, 0, 0, 0.28) 0%, rgba(255, 255, 255, 0.06) 9%, transparent 32%, rgba(0, 0, 0, 0.05) 74%, rgba(0, 0, 0, 0.22) 100%)',
+                transformOrigin: '0 0',
+                paddingLeft: `${geometry.padLeft}px`,
+                paddingRight: `${geometry.padRight}px`,
               }}
-            />
-
-            {/* Subtle vertical book-spine hinge shadow */}
-            <div
-              className="pointer-events-none absolute inset-y-0 left-0 w-3"
-              style={{
-                background:
-                  'linear-gradient(to right, rgba(0, 0, 0, 0.2), transparent)',
-              }}
-            />
-          </div>
-
-          {/* Reverse face of the physical page (visible on desktop past -90deg) */}
-          <div
-            ref={backFaceRef}
-            className="absolute inset-0 overflow-hidden rounded-l-md border border-(--app-border)/70 bg-(--app-surface)"
-            style={{
-              transform: 'rotateY(180deg)',
-              backfaceVisibility: 'hidden',
-              WebkitBackfaceVisibility: 'hidden',
-            }}
-          >
-            {/* Subtle paper translucency bars evoking reversed script through paper */}
-            <div className="flex flex-col gap-5 px-8 pt-12 opacity-[0.07]">
-              <div className="ml-auto h-5 w-2/5 rounded bg-(--app-text-primary)" />
-              <div className="h-3 w-4/5 rounded bg-(--app-text-secondary)" />
-              <div className="h-3 w-3/4 rounded bg-(--app-text-secondary)" />
-              <div className="mt-4 ml-auto h-5 w-3/5 rounded bg-(--app-text-primary)" />
-              <div className="h-3 w-full rounded bg-(--app-text-secondary)" />
-              <div className="h-3 w-5/6 rounded bg-(--app-text-secondary)" />
-              <div className="mt-4 ml-auto h-5 w-1/2 rounded bg-(--app-text-primary)" />
-              <div className="h-3 w-4/5 rounded bg-(--app-text-secondary)" />
+            >
+              <BookSheetContent slice={topSheet} />
             </div>
-
-            {/* Spine shadow on the right edge (meets the center spine when flipped) */}
-            <div
-              className="pointer-events-none absolute inset-0"
-              style={{
-                background:
-                  'linear-gradient(to left, rgba(0, 0, 0, 0.34) 0%, rgba(255, 255, 255, 0.04) 14%, transparent 45%, rgba(0, 0, 0, 0.14) 100%)',
-              }}
-            />
           </div>
         </div>
+
+        {/* Layer 6: Cylindrical 3D paper highlight & curved roll shading on top of flap */}
+        <svg
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          width={geometry.stageWidth}
+          height={geometry.stageHeight}
+        >
+          <defs>
+            <linearGradient
+              ref={flapCylinderGradRef}
+              id={`book-flap-cyl-${gradSuffix}`}
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stopColor="rgba(0, 0, 0, 0.24)" />
+              <stop offset="10%" stopColor="rgba(255, 255, 255, 0.24)" />
+              <stop offset="24%" stopColor="rgba(255, 255, 255, 0.1)" />
+              <stop offset="52%" stopColor="rgba(0, 0, 0, 0.04)" />
+              <stop offset="84%" stopColor="rgba(0, 0, 0, 0.14)" />
+              <stop offset="100%" stopColor="rgba(0, 0, 0, 0.26)" />
+            </linearGradient>
+          </defs>
+          <path
+            ref={flapCylinderPathRef}
+            fill={`url(#book-flap-cyl-${gradSuffix})`}
+          />
+        </svg>
       </div>
     </div>,
     document.body,

@@ -174,7 +174,8 @@ export function useBookPageTurn({
             domRefsRef.current,
             current,
             active.direction,
-            active.geometry.isWide,
+            active.geometry,
+            active.grabYRatio,
           )
         }
 
@@ -199,6 +200,7 @@ export function useBookPageTurn({
       targetSurah: QuranSurah,
       targetVerses: Array<QuranVerse>,
       geometry: BookStageGeometry,
+      grabYRatio = 0.14,
     ): BookTurnSession => {
       const bookmarks = useBookmarksStore.getState()
       const currentSlice = captureVisibleSheetSlice(
@@ -221,8 +223,9 @@ export function useBookPageTurn({
         id: turnCounterRef.current,
         direction,
         geometry,
+        grabYRatio,
         underSheet: direction === 'next' ? targetSlice : currentSlice,
-        turningSheet: direction === 'next' ? currentSlice : targetSlice,
+        topSheet: direction === 'next' ? currentSlice : targetSlice,
       }
     },
     [],
@@ -276,7 +279,7 @@ export function useBookPageTurn({
         onNavigateRef.current(targetSurahId)
         window.scrollTo({ top: 0, behavior: 'instant' })
 
-        const durationMs = geometry.isWide ? 460 : 390
+        const durationMs = geometry.isWide ? 520 : 440
         animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
       }
 
@@ -330,7 +333,7 @@ export function useBookPageTurn({
     setInitialProgress(0)
     setSession(nextSession)
 
-    const durationMs = geometry.isWide ? 440 : 370
+    const durationMs = geometry.isWide ? 500 : 420
     animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
   }, [surah, verses, animateProgress, createSession, finishSession])
 
@@ -416,7 +419,15 @@ export function useBookPageTurn({
       const geometry = measureBookStageGeometry(container)
       gesture.direction = direction
       gesture.targetId = targetId
-      gesture.dragSpan = Math.max(220, Math.min(geometry.colWidth * 0.78, 380))
+      gesture.dragSpan = Math.max(240, Math.min(geometry.colWidth * 0.85, 440))
+
+      const grabYRatio = Math.max(
+        0,
+        Math.min(
+          1,
+          (gesture.startY - geometry.stageTop) / geometry.stageHeight,
+        ),
+      )
 
       const cachedVerses = getCachedVersesBySurah(targetId)
       const nextSession = createSession(
@@ -426,6 +437,7 @@ export function useBookPageTurn({
         targetSurah,
         cachedVerses ?? [],
         geometry,
+        grabYRatio,
       )
 
       sessionRef.current = nextSession
@@ -448,8 +460,8 @@ export function useBookPageTurn({
             ...nextSession,
             underSheet:
               direction === 'next' ? updatedSlice : nextSession.underSheet,
-            turningSheet:
-              direction === 'prev' ? updatedSlice : nextSession.turningSheet,
+            topSheet:
+              direction === 'prev' ? updatedSlice : nextSession.topSheet,
           }
           sessionRef.current = patched
           setInitialProgress(progressRef.current)
@@ -534,7 +546,8 @@ export function useBookPageTurn({
           domRefsRef.current,
           p,
           active.direction,
-          active.geometry.isWide,
+          active.geometry,
+          active.grabYRatio,
         )
       }
     }
@@ -675,7 +688,8 @@ export function useBookPageTurn({
         refs,
         progressRef.current,
         active.direction,
-        active.geometry.isWide,
+        active.geometry,
+        active.grabYRatio,
       )
     }
   }, [])
