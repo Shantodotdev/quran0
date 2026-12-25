@@ -10,6 +10,7 @@ import type {
   BookStageGeometry,
   BookTurnDirection,
   BookTurnDomRefs,
+  BookTurnMode,
   BookTurnSession,
 } from '#/components/book-page-turn'
 import {
@@ -136,13 +137,11 @@ export function useBookPageTurn({
   const containerRef = useRef<HTMLDivElement>(null)
   const [session, setSession] = useState<BookTurnSession | null>(null)
   const [initialProgress, setInitialProgress] = useState(0)
-  const [desktopSlideClass, setDesktopSlideClass] = useState('')
 
   const domRefsRef = useRef<BookTurnDomRefs | null>(null)
   const sessionRef = useRef<BookTurnSession | null>(null)
   const progressRef = useRef(0)
   const rafIdRef = useRef<number | null>(null)
-  const desktopSlideTimerRef = useRef<number | null>(null)
   const turnCounterRef = useRef(0)
 
   // Always-fresh refs so native event listeners never see stale closures
@@ -176,33 +175,10 @@ export function useBookPageTurn({
     setSession(null)
   }, [cancelAnimation])
 
-  const triggerDesktopSlide = useCallback((direction: BookTurnDirection) => {
-    if (prefersReducedMotion()) return
-    if (desktopSlideTimerRef.current !== null) {
-      window.clearTimeout(desktopSlideTimerRef.current)
-      desktopSlideTimerRef.current = null
-    }
-    const cls =
-      direction === 'next'
-        ? 'animate-desktop-slide-next'
-        : 'animate-desktop-slide-prev'
-    setDesktopSlideClass('')
-    window.requestAnimationFrame(() => {
-      setDesktopSlideClass(cls)
-    })
-    desktopSlideTimerRef.current = window.setTimeout(() => {
-      setDesktopSlideClass('')
-      desktopSlideTimerRef.current = null
-    }, 280)
-  }, [])
-
   // Clean up any running animation strictly on unmount (not on surah change).
   useEffect(() => {
     return () => {
       cancelAnimation()
-      if (desktopSlideTimerRef.current !== null) {
-        window.clearTimeout(desktopSlideTimerRef.current)
-      }
     }
   }, [cancelAnimation])
 
@@ -234,6 +210,7 @@ export function useBookPageTurn({
             active.direction,
             active.geometry,
             active.grabYRatio,
+            active.mode,
           )
         }
 
@@ -252,6 +229,7 @@ export function useBookPageTurn({
 
   const createSession = useCallback(
     (
+      mode: BookTurnMode,
       direction: BookTurnDirection,
       fromSurah: QuranSurah,
       fromVerses: Array<QuranVerse>,
@@ -279,6 +257,7 @@ export function useBookPageTurn({
 
       return {
         id: turnCounterRef.current,
+        mode,
         direction,
         geometry,
         grabYRatio,
@@ -312,16 +291,7 @@ export function useBookPageTurn({
 
       const direction: BookTurnDirection =
         targetSurahId > currentSurah.id ? 'next' : 'prev'
-
-      // Desktop uses a clean, unclipped horizontal slide instead of the 3D peel
-      if (!isMobileBookViewport()) {
-        finishSession()
-        initiatedTargetRef.current = targetSurahId
-        onNavigateRef.current(targetSurahId)
-        window.scrollTo({ top: 0, behavior: 'instant' })
-        triggerDesktopSlide(direction)
-        return
-      }
+      const mode: BookTurnMode = isMobileBookViewport() ? 'peel' : 'slide'
 
       const targetSurah = getSurahById(targetSurahId)
       if (!targetSurah) return
@@ -330,6 +300,7 @@ export function useBookPageTurn({
         cancelAnimation()
         const geometry = measureBookStageGeometry(containerRef.current)
         const nextSession = createSession(
+          mode,
           direction,
           surahRef.current,
           versesRef.current,
@@ -347,7 +318,7 @@ export function useBookPageTurn({
         onNavigateRef.current(targetSurahId)
         window.scrollTo({ top: 0, behavior: 'instant' })
 
-        const durationMs = geometry.isWide ? 520 : 440
+        const durationMs = mode === 'peel' ? 440 : 380
         animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
       }
 
@@ -357,18 +328,12 @@ export function useBookPageTurn({
         return
       }
 
-      // Rare uncached target (e.g. direct jump): load quickly then flip cleanly.
+      // Rare uncached target (e.g. direct jump): load quickly then animate cleanly.
       void prefetchSurah(targetSurahId).then((loaded) => {
         launchTurn(loaded ?? [])
       })
     },
-    [
-      animateProgress,
-      cancelAnimation,
-      createSession,
-      finishSession,
-      triggerDesktopSlide,
-    ],
+    [animateProgress, cancelAnimation, createSession, finishSession],
   )
 
   // Handle external surah-to-surah navigations (browser Back/Forward or AudioPlayer).
@@ -392,14 +357,11 @@ export function useBookPageTurn({
 
     const direction: BookTurnDirection =
       surah.id > prev.surah.id ? 'next' : 'prev'
-
-    if (!isMobileBookViewport()) {
-      triggerDesktopSlide(direction)
-      return
-    }
+    const mode: BookTurnMode = isMobileBookViewport() ? 'peel' : 'slide'
 
     const geometry = measureBookStageGeometry(containerRef.current)
     const nextSession = createSession(
+      mode,
       direction,
       prev.surah,
       prev.verses,
@@ -413,16 +375,9 @@ export function useBookPageTurn({
     setInitialProgress(0)
     setSession(nextSession)
 
-    const durationMs = geometry.isWide ? 500 : 420
+    const durationMs = mode === 'peel' ? 420 : 360
     animateProgress(0, 1, durationMs, easeBookTurn, finishSession)
-  }, [
-    surah,
-    verses,
-    animateProgress,
-    createSession,
-    finishSession,
-    triggerDesktopSlide,
-  ])
+  }, [surah, verses, animateProgress, createSession, finishSession])
 
   // Keyboard ArrowLeft / ArrowRight book flipping on desktop.
   useEffect(() => {
@@ -519,6 +474,7 @@ export function useBookPageTurn({
 
       const cachedVerses = getCachedVersesBySurah(targetId)
       const nextSession = createSession(
+        'peel',
         direction,
         currentSurah,
         versesRef.current,
@@ -650,6 +606,7 @@ export function useBookPageTurn({
           active.direction,
           active.geometry,
           active.grabYRatio,
+          active.mode,
         )
       }
     }
@@ -792,6 +749,7 @@ export function useBookPageTurn({
         active.direction,
         active.geometry,
         active.grabYRatio,
+        active.mode,
       )
     }
   }, [])
@@ -803,6 +761,5 @@ export function useBookPageTurn({
     handleRefsReady,
     turnToSurah,
     isTurning: session !== null,
-    desktopSlideClass,
   }
 }

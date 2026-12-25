@@ -196,7 +196,6 @@ function SurahPage() {
     handleRefsReady,
     turnToSurah,
     isTurning,
-    desktopSlideClass,
   } = useBookPageTurn({
     surah,
     verses,
@@ -264,9 +263,7 @@ function SurahPage() {
 
       <div
         ref={containerRef}
-        className={`flex w-full flex-col gap-6 will-change-transform ${
-          isTurning ? 'opacity-0' : desktopSlideClass
-        }`}
+        className={`flex w-full flex-col gap-6 ${isTurning ? 'opacity-0' : ''}`}
       >
         {/* Surah header: prev/next links, metadata, names */}
         <header
@@ -274,14 +271,14 @@ function SurahPage() {
           className="rounded-lg border border-(--app-border) bg-(--app-surface) p-4 shadow-sm"
         >
           {/* Top navigation row */}
-          <div className="flex items-center justify-between border-b border-(--app-border) pb-3 mb-4">
+          <div className="flex select-none items-center justify-between border-b border-(--app-border) pb-3 mb-4">
             {prevSurah ? (
               <Link
                 to="/surah/$surahId"
                 params={{ surahId: String(prevSurah.id) }}
                 onClick={(e) => handleTurnLinkClick(e, prevSurah.id)}
                 onPointerEnter={() => void prefetchSurah(prevSurah.id)}
-                className="inline-flex items-center gap-1 text-sm text-(--app-text-secondary) hover:text-(--app-accent) transition-colors font-medium"
+                className="inline-flex select-none items-center gap-1 text-sm text-(--app-text-secondary) hover:text-(--app-accent) transition-colors font-medium"
               >
                 <ChevronLeft className="size-4" />
                 <span>{prevSurah.nameSimple}</span>
@@ -296,7 +293,7 @@ function SurahPage() {
                 params={{ surahId: String(nextSurah.id) }}
                 onClick={(e) => handleTurnLinkClick(e, nextSurah.id)}
                 onPointerEnter={() => void prefetchSurah(nextSurah.id)}
-                className="inline-flex items-center gap-1 text-sm text-(--app-text-secondary) hover:text-(--app-accent) transition-colors font-medium"
+                className="inline-flex select-none items-center gap-1 text-sm text-(--app-text-secondary) hover:text-(--app-accent) transition-colors font-medium"
               >
                 <span>{nextSurah.nameSimple}</span>
                 <ChevronRight className="size-4" />
@@ -392,7 +389,7 @@ function SurahPage() {
         {/* Bottom chapter page-turn bar so readers can flip without scrolling up */}
         <nav
           aria-label="Surah navigation"
-          className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-(--app-border) bg-(--app-surface) p-3 shadow-sm"
+          className="mt-2 flex select-none items-center justify-between gap-3 rounded-lg border border-(--app-border) bg-(--app-surface) p-3 shadow-sm"
         >
           {prevSurah ? (
             <Link
@@ -400,7 +397,7 @@ function SurahPage() {
               params={{ surahId: String(prevSurah.id) }}
               onClick={(e) => handleTurnLinkClick(e, prevSurah.id)}
               onPointerEnter={() => void prefetchSurah(prevSurah.id)}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-(--app-text-secondary) transition-colors hover:bg-(--app-hover-bg) hover:text-(--app-accent)"
+              className="inline-flex select-none items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-(--app-text-secondary) transition-colors hover:bg-(--app-hover-bg) hover:text-(--app-accent)"
             >
               <ChevronLeft className="size-4" />
               <span>{prevSurah.nameSimple}</span>
@@ -415,7 +412,7 @@ function SurahPage() {
               params={{ surahId: String(nextSurah.id) }}
               onClick={(e) => handleTurnLinkClick(e, nextSurah.id)}
               onPointerEnter={() => void prefetchSurah(nextSurah.id)}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-(--app-text-secondary) transition-colors hover:bg-(--app-hover-bg) hover:text-(--app-accent)"
+              className="inline-flex select-none items-center gap-1.5 rounded-md px-2.5 py-1.5 text-sm font-medium text-(--app-text-secondary) transition-colors hover:bg-(--app-hover-bg) hover:text-(--app-accent)"
             >
               <span>{nextSurah.nameSimple}</span>
               <ChevronRight className="size-4" />

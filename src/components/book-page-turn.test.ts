@@ -34,6 +34,7 @@ const mobileGeometry: BookStageGeometry = {
 function createMockRefs(): BookTurnDomRefs {
   const svgNS = 'http://www.w3.org/2000/svg'
   return {
+    underSheetEl: document.createElement('div'),
     frontClipEl: document.createElement('div'),
     flapClipEl: document.createElement('div'),
     flapMirrorEl: document.createElement('div'),
@@ -104,6 +105,23 @@ describe('applyBookTurnFrame (soft curved page peel)', () => {
     // At p=1, current page has completely peeled away to reveal the previous surah
     applyBookTurnFrame(refs, 1, 'prev', mobileGeometry)
     expect(refs.flapClipEl?.style.opacity).toBe('0')
+  })
+
+  it('runs a smooth dual-layer cross-slide in desktop slide mode without clipping', () => {
+    const refs = createMockRefs()
+
+    applyBookTurnFrame(refs, 0, 'next', desktopGeometry, 0.14, 'slide')
+    expect(Number(refs.frontClipEl?.style.opacity)).toBe(1)
+    expect(Number(refs.underSheetEl?.style.opacity)).toBe(0)
+
+    applyBookTurnFrame(refs, 0.5, 'next', desktopGeometry, 0.14, 'slide')
+    expect(refs.frontClipEl?.style.transform).toContain('translate3d(-')
+    expect(refs.underSheetEl?.style.transform).toContain('translate3d(')
+    expect(Number(refs.underSheetEl?.style.opacity)).toBeGreaterThan(0.5)
+
+    applyBookTurnFrame(refs, 1, 'next', desktopGeometry, 0.14, 'slide')
+    expect(Number(refs.frontClipEl?.style.opacity)).toBe(0)
+    expect(Number(refs.underSheetEl?.style.opacity)).toBe(1)
   })
 })
 

@@ -259,43 +259,11 @@ body {
   animation: book-tab-prev 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-@keyframes desktop-slide-next {
-  from {
-    opacity: 0.2;
-    transform: translate3d(56px, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes desktop-slide-prev {
-  from {
-    opacity: 0.2;
-    transform: translate3d(-56px, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-.animate-desktop-slide-next {
-  animation: desktop-slide-next 0.26s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-.animate-desktop-slide-prev {
-  animation: desktop-slide-prev 0.26s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .animate-book-open,
   .animate-book-close,
   .animate-book-tab-next,
-  .animate-book-tab-prev,
-  .animate-desktop-slide-next,
-  .animate-desktop-slide-prev {
+  .animate-book-tab-prev {
     animation: none;
   }
 }

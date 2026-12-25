@@ -6,6 +6,7 @@ import { getSurahById } from '#/data/quran/quran-data'
 import type { QuranSurah, QuranVerse } from '#/data/quran/types'
 
 export type BookTurnDirection = 'next' | 'prev'
+export type BookTurnMode = 'peel' | 'slide'
 
 export interface BookStageGeometry {
   stageTop: number
@@ -32,18 +33,21 @@ export interface BookSheetSlice {
 export interface BookTurnSession {
   /** Monotonic ID so consecutive rapid turns reset cleanly */
   id: number
+  mode: BookTurnMode
   direction: BookTurnDirection
   geometry: BookStageGeometry
   /** Vertical drag origin ratio (0 = top, 1 = bottom). Defaults near top (0.14). */
   grabYRatio: number
-  /** Target surah resting underneath, revealed as the current page peels away */
+  /** Target surah resting underneath / sliding in */
   underSheet: BookSheetSlice
-  /** Current surah peeling away from top-right ('next') or top-left ('prev') */
+  /** Current surah peeling away ('peel') or sliding out ('slide') */
   topSheet: BookSheetSlice
 }
 
 export interface BookTurnDomRefs {
-  /** Clipped front face of the peeling page */
+  /** Incoming/revealed page container (animated on desktop slide, static on mobile peel) */
+  underSheetEl: HTMLDivElement | null
+  /** Clipped front face of the peeling/outgoing page */
   frontClipEl: HTMLDivElement | null
   /** Full-viewport container clipped to the curved curled-over paper back */
   flapClipEl: HTMLDivElement | null
@@ -386,8 +390,45 @@ export function applyBookTurnFrame(
   direction: BookTurnDirection,
   geometry: BookStageGeometry,
   grabYRatio = 0.14,
+  mode: BookTurnMode = 'peel',
 ) {
   const u = Math.max(0, Math.min(1, progress))
+
+  if (mode === 'slide') {
+    // Smooth, unclipped dual-layer horizontal glide for desktop:
+    // outgoing surah glides smoothly out while incoming surah glides smoothly in.
+    const travel = Math.min(220, Math.max(140, geometry.colWidth * 0.28))
+    const sign = direction === 'next' ? 1 : -1
+
+    const outX = -sign * travel * u
+    const outOpacity = Math.max(0, Math.pow(1 - u, 1.45))
+
+    const inX = sign * travel * (1 - u)
+    const inOpacity = Math.min(1, Math.pow(u, 0.7))
+
+    if (refs.frontClipEl) {
+      refs.frontClipEl.style.clipPath = 'none'
+      refs.frontClipEl.style.transform = `translate3d(${outX.toFixed(1)}px, 0, 0)`
+      refs.frontClipEl.style.opacity = outOpacity.toFixed(3)
+    }
+
+    if (refs.underSheetEl) {
+      refs.underSheetEl.style.transform = `translate3d(${inX.toFixed(1)}px, 0, 0)`
+      refs.underSheetEl.style.opacity = inOpacity.toFixed(3)
+    }
+
+    return
+  }
+
+  // Ensure slide transforms are neutral during mobile curved peel mode
+  if (refs.underSheetEl) {
+    refs.underSheetEl.style.transform = ''
+    refs.underSheetEl.style.opacity = '1'
+  }
+  if (refs.frontClipEl) {
+    refs.frontClipEl.style.transform = ''
+    refs.frontClipEl.style.opacity = '1'
+  }
 
   const W = geometry.colWidth
   const H = geometry.stageHeight
@@ -651,6 +692,7 @@ export function BookPageTurnOverlay({
   initialProgress,
   onRefsReady,
 }: BookPageTurnOverlayProps) {
+  const underSheetRef = useRef<HTMLDivElement>(null)
   const frontClipRef = useRef<HTMLDivElement>(null)
   const flapClipRef = useRef<HTMLDivElement>(null)
   const flapMirrorRef = useRef<HTMLDivElement>(null)
@@ -665,6 +707,7 @@ export function BookPageTurnOverlay({
 
   useEffect(() => {
     const refs: BookTurnDomRefs = {
+      underSheetEl: underSheetRef.current,
       frontClipEl: frontClipRef.current,
       flapClipEl: flapClipRef.current,
       flapMirrorEl: flapMirrorRef.current,
@@ -683,6 +726,7 @@ export function BookPageTurnOverlay({
       session.direction,
       session.geometry,
       session.grabYRatio,
+      session.mode,
     )
     onRefsReady(refs)
   }, [session, initialProgress, onRefsReady])
@@ -691,8 +735,50 @@ export function BookPageTurnOverlay({
     return null
   }
 
-  const { geometry, underSheet, topSheet } = session
+  const { geometry, underSheet, topSheet, mode } = session
   const gradSuffix = String(session.id)
+
+  if (mode === 'slide') {
+    return createPortal(
+      <div
+        aria-hidden="true"
+        className="fixed inset-x-0 bottom-0 z-30 pointer-events-none select-none overflow-hidden bg-(--app-bg)"
+        style={{ top: `${geometry.stageTop}px` }}
+      >
+        <div className="relative h-full w-full">
+          {/* Outgoing surah smoothly gliding out */}
+          <div
+            ref={frontClipRef}
+            className="absolute top-0 bottom-0 overflow-hidden will-change-[transform,opacity]"
+            style={{
+              left: `${geometry.colLeft}px`,
+              width: `${geometry.colWidth}px`,
+              paddingLeft: `${geometry.padLeft}px`,
+              paddingRight: `${geometry.padRight}px`,
+            }}
+          >
+            <BookSheetContent slice={topSheet} />
+          </div>
+
+          {/* Incoming surah smoothly gliding in */}
+          <div
+            ref={underSheetRef}
+            className="absolute top-0 bottom-0 overflow-hidden will-change-[transform,opacity]"
+            style={{
+              left: `${geometry.colLeft}px`,
+              width: `${geometry.colWidth}px`,
+              paddingLeft: `${geometry.padLeft}px`,
+              paddingRight: `${geometry.padRight}px`,
+              opacity: 0,
+            }}
+          >
+            <BookSheetContent slice={underSheet} />
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )
+  }
 
   return createPortal(
     <div
@@ -703,6 +789,7 @@ export function BookPageTurnOverlay({
       <div className="relative h-full w-full">
         {/* Layer 1: Revealed page sitting crisp and steady underneath */}
         <div
+          ref={underSheetRef}
           className="absolute top-0 bottom-0 overflow-hidden bg-(--app-bg)"
           style={{
             left: `${geometry.colLeft}px`,
